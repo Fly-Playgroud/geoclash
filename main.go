@@ -42,10 +42,11 @@ const usage = `geoclash —— 按实测出口归属地为 Clash 节点分组
   run           前台运行（默认命令）
   install       [--here] [--wait]  把程序复制到 %s 并安装开机自启、在后台启动；
                 --here 表示程序留在当前位置，数据也放在当前位置；
-                --wait 表示等实测分组接入 Clash 后再返回
-  uninstall     移除开机自启、停止后台进程、移除 Verge 脚本中的 geoclash 区块
-  start         [--wait]  在后台启动
-  stop          停止后台进程
+                --wait 表示等实测分组接入 Clash 后再返回；
+                同目录下有 geoclash-island 时一并安装灵动岛并开机自启
+  uninstall     移除开机自启、停止后台进程（含灵动岛）、移除 Verge 脚本中的 geoclash 区块
+  start         [--wait]  在后台启动（含灵动岛）
+  stop          停止后台进程（含灵动岛）
   status        查看运行状态、自启状态、上一轮检测摘要
   refresh       立即触发一轮检测
   reset-switch  [组名…] [--all-profiles]  清除切换记录，重新执行一次「首次自动切换」
@@ -407,11 +408,12 @@ func selfPath() (string, error) {
 	return exe, nil
 }
 
-func exeName() string {
+// exeName 返回程序 base 在当前平台上的可执行文件名（Windows 加 .exe）。
+func exeName(base string) string {
 	if runtime.GOOS == "windows" {
-		return "geoclash.exe"
+		return base + ".exe"
 	}
-	return "geoclash"
+	return base
 }
 
 // migrateLegacy 在目标目录还没有配置时，把旧版本数据目录（用户配置目录下的 geoclash）中的
@@ -490,7 +492,7 @@ func cmdInstall(o options) error {
 	} else if target, err = config.DefaultDir(); err != nil {
 		return err
 	}
-	exe := filepath.Join(target, exeName())
+	exe := filepath.Join(target, exeName(autostart.NameService))
 	if o.here {
 		exe = self
 	}
@@ -520,7 +522,7 @@ func cmdInstall(o options) error {
 	if err != nil {
 		return err
 	}
-	spec := autostart.Spec{Exe: exe, Config: o.config, Log: o.log}
+	spec := autostart.ServiceSpec(exe, o.config, o.log)
 	managed, err := autostart.Install(spec)
 	if err != nil {
 		return fmt.Errorf("安装开机自启失败：%w", err)
@@ -530,9 +532,10 @@ func cmdInstall(o options) error {
 			return fmt.Errorf("后台启动失败：%w", err)
 		}
 	}
-	_, detail := autostart.Status()
+	_, detail := autostart.Status(autostart.NameService)
 	fmt.Println("数据目录：", filepath.Dir(o.config))
 	fmt.Println("已安装开机自启：", detail)
+	installIsland(filepath.Dir(self), filepath.Dir(o.config), o.config)
 	if !c.waitUp(15 * time.Second) {
 		fmt.Println("后台进程尚未就绪，请查看日志：", o.log)
 		return nil
@@ -559,7 +562,8 @@ func fileExists(p string) bool {
 }
 
 func cmdUninstall(o options) error {
-	if err := autostart.Uninstall(); err != nil {
+	uninstallIsland(filepath.Dir(o.config))
+	if err := autostart.Uninstall(autostart.NameService); err != nil {
 		return fmt.Errorf("移除开机自启失败：%w", err)
 	}
 	fmt.Println("已移除开机自启")
@@ -631,15 +635,16 @@ func cmdStart(o options) error {
 		return nil
 	}
 	// 数据与程序放在一起：优先启动配置所在目录中的程序
-	exe := filepath.Join(filepath.Dir(o.config), exeName())
+	exe := filepath.Join(filepath.Dir(o.config), exeName(autostart.NameService))
 	if !fileExists(exe) {
 		if exe, err = selfPath(); err != nil {
 			return err
 		}
 	}
-	if err := autostart.Spawn(autostart.Spec{Exe: exe, Config: o.config, Log: o.log}); err != nil {
+	if err := autostart.Spawn(autostart.ServiceSpec(exe, o.config, o.log)); err != nil {
 		return err
 	}
+	startIsland(filepath.Dir(o.config), o.config)
 	if !c.waitUp(15 * time.Second) {
 		return fmt.Errorf("启动超时，请查看日志：%s", o.log)
 	}
@@ -652,6 +657,7 @@ func cmdStop(o options) error {
 	if err != nil {
 		return err
 	}
+	stopIsland(filepath.Dir(o.config))
 	if _, running := c.health(); !running {
 		fmt.Println("没有运行中的实例")
 		return nil
@@ -669,12 +675,13 @@ func cmdStop(o options) error {
 // ---------- status / refresh / reset-switch / script / discover ----------
 
 func cmdStatus(o options) error {
-	installed, detail := autostart.Status()
+	installed, detail := autostart.Status(autostart.NameService)
 	if installed {
 		fmt.Println("开机自启：已安装 —", detail)
 	} else {
 		fmt.Println("开机自启：未安装")
 	}
+	printIslandStatus(filepath.Dir(o.config))
 	c, err := newAPI(o)
 	if err != nil {
 		return err

@@ -5,12 +5,10 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +23,6 @@ import (
 	"geoclash/internal/probe"
 	"geoclash/internal/source"
 	"geoclash/internal/store"
-	"geoclash/internal/verge"
 )
 
 // Snapshot 是对外提供服务的只读数据，每轮检测后整体替换。
@@ -53,8 +50,13 @@ type App struct {
 	snap    atomic.Pointer[Snapshot]
 	running atomic.Bool
 	synced  atomic.Bool // 实测分组已加载到 Clash 内核
-	trigger chan struct{}
-	lastFP  atomicString // 上次读取节点时来源文件的指纹
+	// 当前这一遍检测的进度（重试时重新计数）
+	progressDone  atomic.Int64
+	progressTotal atomic.Int64
+	trigger       chan struct{}
+	lastFP        atomicString     // 上次读取节点时来源文件的指纹
+	ctl           *controllerCache // controller 客户端的唯一获取入口
+	exit          *exitMonitor     // 当前节点出口监测
 }
 
 // atomicString 是并发安全的字符串。
@@ -93,6 +95,8 @@ func New(cfg *config.Config, st *store.Store, logger *log.Logger) (*App, error) 
 		client:  &http.Client{Transport: &http.Transport{Proxy: nil}},
 		trigger: make(chan struct{}, 1),
 	}
+	a.ctl = &controllerCache{cfg: cfg.Controller, discover: a.discover}
+	a.exit = newExitMonitor(exitDeps{cfg: cfg, log: logger, ctl: a.ctl, appSnapshot: a.Snapshot, probe: a.probeNode})
 	// 启动时立即用上次的结果提供服务，不必等第一轮检测完成
 	env, envErr := a.discover()
 	a.publish(a.buildSnapshot(env, envErr, nil))
@@ -123,6 +127,12 @@ func (a *App) Running() bool { return a.running.Load() }
 // Synced 表示实测分组是否已加载到 Clash 内核。
 func (a *App) Synced() bool { return a.synced.Load() }
 
+// Progress 返回当前这一遍检测已完成和总共要检测的节点数；失败重试会开始新的一遍并重新计数。
+// 仅在 Running 为 true 时有意义。
+func (a *App) Progress() (done, total int) {
+	return int(a.progressDone.Load()), int(a.progressTotal.Load())
+}
+
 func (a *App) publish(s *Snapshot) { a.snap.Store(s) }
 
 // Trigger 请求立即执行一轮检测；已有待执行的请求时忽略。
@@ -134,8 +144,9 @@ func (a *App) Trigger() {
 }
 
 // Run 立即执行一轮完整检测，然后按间隔循环；同时按 watch 间隔检查节点来源文件，
-// 文件变化时执行增量检测。直到 ctx 结束。
+// 文件变化时执行增量检测。当前节点出口监测在独立的 goroutine 中运行。直到 ctx 结束。
 func (a *App) Run(ctx context.Context) {
+	go a.exit.loop(ctx)
 	a.initialSync(ctx)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -363,91 +374,6 @@ func (a *App) finish(ctx context.Context, env *discover.Env, envErr error, errs 
 	}
 }
 
-// probeAll 并发检测全部节点；失败的节点在本轮内按 retries 重试，应对时通时断的节点。
-func (a *App) probeAll(ctx context.Context, nodes []source.Node) map[string]probe.Result {
-	results := a.probePass(ctx, nodes)
-	// 全部失败多半是网络尚未就绪（例如刚从睡眠中唤醒，Clash 就更新了订阅），等一会儿再整体重测一次
-	if len(nodes) >= 3 && countOK(results) == 0 && ctx.Err() == nil {
-		a.log.Printf("全部 %d 个节点检测失败，可能网络尚未就绪，%s 后重试", len(nodes), outageWait)
-		select {
-		case <-ctx.Done():
-			return results
-		case <-time.After(outageWait):
-		}
-		results = a.probePass(ctx, nodes)
-	}
-	for i := 0; i < a.cfg.Probe.Retries && ctx.Err() == nil; i++ {
-		var failed []source.Node
-		for _, n := range nodes {
-			if r, ok := results[store.NodeKey(n.Mapping)]; ok && !r.OK() {
-				failed = append(failed, n)
-			}
-		}
-		if len(failed) == 0 {
-			break
-		}
-		a.log.Printf("重试失败的节点：%d 个", len(failed))
-		for k, r := range a.probePass(ctx, failed) {
-			if r.OK() {
-				results[k] = r
-			}
-		}
-	}
-	return results
-}
-
-// outageWait 是全部节点检测失败时，整体重测前的等待时间。
-const outageWait = 60 * time.Second
-
-func countOK(results map[string]probe.Result) int {
-	n := 0
-	for _, r := range results {
-		if r.OK() {
-			n++
-		}
-	}
-	return n
-}
-
-func (a *App) probePass(ctx context.Context, nodes []source.Node) map[string]probe.Result {
-	results := make(map[string]probe.Result, len(nodes))
-	var mu sync.Mutex
-	sem := make(chan struct{}, a.cfg.Probe.Concurrency)
-	var wg sync.WaitGroup
-	perNode := a.cfg.Probe.Timeout.D()*time.Duration(len(a.prober.Providers)+1) + 5*time.Second
-	for _, n := range nodes {
-		key := store.NodeKey(n.Mapping)
-		mu.Lock()
-		_, dup := results[key]
-		results[key] = probe.Result{} // 占位，避免重复节点被检测两次
-		mu.Unlock()
-		if dup {
-			continue
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(n source.Node, key string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			defer func() {
-				if p := recover(); p != nil {
-					mu.Lock()
-					results[key] = probe.Result{Err: fmt.Sprintf("检测时发生异常：%v", p)}
-					mu.Unlock()
-				}
-			}()
-			nctx, cancel := context.WithTimeout(ctx, perNode)
-			defer cancel()
-			r := a.prober.Probe(nctx, n.Mapping, a.store.City)
-			mu.Lock()
-			results[key] = r
-			mu.Unlock()
-		}(n, key)
-	}
-	wg.Wait()
-	return results
-}
-
 // discover 在需要时探测本机 Clash 环境。
 func (a *App) discover() (*discover.Env, error) {
 	env, err := discover.Discover()
@@ -484,95 +410,6 @@ func hostOf(raw string) string {
 		return "(无效链接)"
 	}
 	return u.Host
-}
-
-// buildSnapshot 根据当前状态生成快照：分组、provider 内容、脚本区块。
-func (a *App) buildSnapshot(env *discover.Env, envErr error, roundErrs []string) *Snapshot {
-	nodes := a.store.Nodes()
-	p := plan.Build(a.cfg, nodes, a.store.Order())
-	s := &Snapshot{
-		Plan:      p,
-		Providers: map[string][]byte{},
-		Env:       env,
-		Nodes:     nodes,
-		Round:     a.store.Round(),
-		Notices:   append([]string(nil), roundErrs...),
-	}
-	if envErr != nil {
-		s.EnvErr = envErr.Error()
-	}
-	for i := range p.Groups {
-		g := &p.Groups[i]
-		if len(g.Members) == 0 {
-			continue
-		}
-		y, err := plan.ProviderYAML(g)
-		if err != nil {
-			a.log.Printf("生成 provider %s 失败：%v", g.ID, err)
-			continue
-		}
-		s.Providers[g.ID] = y
-	}
-	block, err := verge.Block(a.blockData(p))
-	if err != nil {
-		a.log.Printf("生成脚本区块失败：%v", err)
-	}
-	s.Block, s.BlockHash = block, verge.Hash(block)
-	return s
-}
-
-// BlockData 返回当前分组对应的脚本区块数据。
-func (a *App) blockData(p *plan.Plan) verge.Data {
-	d := verge.Data{
-		Base:             "http://" + a.publicAddr(),
-		Prefix:           verge.ProviderPrefix,
-		Selector:         a.cfg.SelectorName,
-		Processes:        processNames(),
-		ProviderInterval: 3600,
-		PathDir:          "./geoclash",
-		Attach: verge.Attach{
-			Mode:    a.cfg.AttachTo.Mode,
-			Groups:  a.cfg.AttachTo.Groups,
-			Exclude: a.cfg.AttachExclude,
-		},
-	}
-	for _, g := range p.Groups {
-		d.Groups = append(d.Groups, verge.GroupDef{
-			ID: g.ID, Name: g.Name, Type: g.Type, URL: g.TestURL, Interval: g.Interval, Tolerance: g.Tolerance,
-		})
-	}
-	return d
-}
-
-// BlockData 供命令行预览使用。
-func (a *App) BlockData() verge.Data { return a.blockData(a.Snapshot().Plan) }
-
-// publicAddr 把监听地址转换为 Clash 可以访问的地址。
-func (a *App) publicAddr() string {
-	host, port, err := net.SplitHostPort(a.cfg.Listen)
-	if err != nil {
-		return a.cfg.Listen
-	}
-	switch host {
-	case "", "0.0.0.0", "::":
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, port)
-}
-
-// processNames 返回 PROCESS-NAME 规则中使用的进程名：当前可执行文件名，以及标准名称。
-func processNames() []string {
-	std := "geoclash"
-	if runtime.GOOS == "windows" {
-		std += ".exe"
-	}
-	names := []string{std}
-	if exe, err := os.Executable(); err == nil {
-		if b := filepath.Base(exe); b != std {
-			names = append(names, b)
-		}
-	}
-	return names
 }
 
 // Config 返回配置。

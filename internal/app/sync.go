@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -53,30 +54,6 @@ type SwitchResult struct {
 	Text    string `json:"text"`
 }
 
-// controllerFor 返回可用的 controller 客户端：优先使用配置，其次自动发现；不可用时返回 nil。
-func (a *App) controllerFor(ctx context.Context, env *discover.Env) (*controller.Client, error) {
-	c := a.cfg.Controller
-	if c.URL == "" && env != nil {
-		c.URL = env.Controller.URL
-		if c.Secret == "" {
-			c.Secret = env.Controller.Secret
-		}
-	}
-	if c.URL == "" {
-		return nil, errors.New("没有找到可用的 controller")
-	}
-	cl, err := controller.New(c.URL, c.Secret)
-	if err != nil {
-		return nil, err
-	}
-	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if _, err := cl.Version(vctx); err != nil {
-		return nil, fmt.Errorf("controller %s 不可用：%w", c.URL, err)
-	}
-	return cl, nil
-}
-
 // syncClash 把本轮结果同步到 Clash：写入脚本区块 → 热重载或刷新 provider → 首次自动切换。
 // 返回需要在状态页提示的信息。
 func (a *App) syncClash(ctx context.Context, env *discover.Env, snap *Snapshot) []string {
@@ -103,13 +80,14 @@ func (a *App) syncClash(ctx context.Context, env *discover.Env, snap *Snapshot) 
 		}
 	}
 
-	ctl, err := a.controllerFor(ctx, env)
+	ctl, err := a.ctl.fresh(ctx, env)
 	if err != nil {
 		notices = append(notices, err.Error()+"；provider 将依靠自身的刷新周期更新")
 		return notices
 	}
 	proxies, err := ctl.Proxies(ctx)
 	if err != nil {
+		a.ctl.invalidate()
 		return append(notices, "读取内核分组失败："+err.Error())
 	}
 
@@ -196,7 +174,7 @@ func (a *App) attachNotices(proxies map[string]controller.Proxy) []string {
 		switch {
 		case !ok:
 			out = append(out, fmt.Sprintf("attach-to 中的分组「%s」在当前订阅中不存在，已跳过", name))
-		case p.Type != "Selector":
+		case p.Type != controller.TypeSelector:
 			out = append(out, fmt.Sprintf("attach-to 中的分组「%s」不是 select 组（%s），已跳过", name, p.Type))
 		}
 	}
@@ -239,7 +217,7 @@ func (a *App) autoSwitch(ctx context.Context, ctl *controller.Client, proxies ma
 			continue
 		}
 		// GLOBAL 是内核内置的全局模式选择组，包含所有分组，不属于挂接对象
-		if name == selName || name == "GLOBAL" || p.Type != "Selector" || !contains(p.All, selName) {
+		if name == selName || name == controller.GlobalGroup || p.Type != controller.TypeSelector || !slices.Contains(p.All, selName) {
 			if len(only) > 0 {
 				add(name, OutcomeNotAttach)
 			}
@@ -262,34 +240,18 @@ func (a *App) autoSwitch(ctx context.Context, ctl *controller.Client, proxies ma
 	return results
 }
 
-// decide 沿着 now 逐层解析分组当前的选择，决定是否需要切换。
+// decide 沿着 now 逐层解析分组当前的选择，决定是否需要切换：链路已经过实测分组时不切换；
+// 最终指向真实节点时切换；指向内置策略或出现环路时保守处理，不切换。
 func decide(proxies map[string]controller.Proxy, group, selector string) string {
-	seen := map[string]bool{}
-	cur := group
-	for i := 0; i < 64; i++ {
-		if cur == selector {
-			return OutcomeAlready
-		}
-		if seen[cur] {
-			return OutcomeBuiltin // 出现环路时保守处理，不切换
-		}
-		seen[cur] = true
-		p, ok := proxies[cur]
-		if !ok {
-			return OutcomeSwitched // 未知名称视为真实节点
-		}
-		if p.IsBuiltin() {
-			return OutcomeBuiltin
-		}
-		if !p.IsGroup() {
-			return OutcomeSwitched
-		}
-		if p.Now == "" {
-			return OutcomeBuiltin
-		}
-		cur = p.Now
+	path, end := walkChain(proxies, group)
+	switch {
+	case slices.Contains(path, selector):
+		return OutcomeAlready
+	case end == ChainNode:
+		return OutcomeSwitched
+	default:
+		return OutcomeBuiltin
 	}
-	return OutcomeBuiltin
 }
 
 // ResetSwitch 清除切换记录并立即重新判断。geoclash 正在运行时由 HTTP 接口调用。
@@ -304,7 +266,7 @@ func (a *App) ResetSwitch(ctx context.Context, groups []string, allProfiles bool
 			a.log.Printf("保存状态失败：%v", err)
 		}
 	}()
-	ctl, err := a.controllerFor(ctx, env)
+	ctl, err := a.ctl.fresh(ctx, env)
 	if err != nil {
 		return nil, fmt.Errorf("记录已清除，但无法立即切换：%w", err)
 	}
@@ -330,13 +292,4 @@ func sameSet(a, b []string) bool {
 		}
 	}
 	return true
-}
-
-func contains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }

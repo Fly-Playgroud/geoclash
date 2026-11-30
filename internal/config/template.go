@@ -68,4 +68,9 @@ controller:
 verge:
   write-script: true     # 自动写入 Clash Verge Rev 全局扩展脚本中的 geoclash 区块
   hot-reload: true       # 国家集合变化时热重载
+
+# 当前节点出口监测（状态接口与灵动岛使用）：按 Clash 模式解析出当前实际使用的节点，定期实测它的出口
+exit-check:
+  interval: 5m           # 实测间隔；0 关闭。当前节点变化时会立即实测
+  group: ""              # rule 模式下解析的起点分组；留空自动选择订阅的第一个 select 分组
 `

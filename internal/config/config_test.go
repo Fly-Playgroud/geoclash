@@ -85,6 +85,8 @@ func TestInvalid(t *testing.T) {
 		"watch: 2s",
 		"watch-debounce: -1s",
 		"watch-debounce: 10m",
+		"exit-check: { interval: 30s }",
+		"exit-check: { interval: -1m }",
 	} {
 		if _, err := Parse([]byte(in)); err == nil {
 			t.Errorf("%q 应报错", in)
@@ -128,5 +130,29 @@ func TestWatchSettings(t *testing.T) {
 	c, err = Parse([]byte("watch: 0\nwatch-debounce: 0s"))
 	if err != nil || c.Watch.D() != 0 || c.WatchDebounce.D() != 0 {
 		t.Fatalf("0 应表示关闭 / 立即处理：%v %+v", err, c)
+	}
+}
+
+func TestExitCheckSettings(t *testing.T) {
+	tests := []struct {
+		name         string
+		in           string
+		wantInterval time.Duration
+		wantGroup    string
+	}{
+		{"默认", "", 5 * time.Minute, ""},
+		{"关闭", "exit-check: { interval: 0 }", 0, ""},
+		{"自定义", "exit-check: { interval: 10m, group: 节点选择 }", 10 * time.Minute, "节点选择"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := Parse([]byte(tt.in))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.ExitCheck.Interval.D() != tt.wantInterval || c.ExitCheck.Group != tt.wantGroup {
+				t.Errorf("exit-check = %+v", c.ExitCheck)
+			}
+		})
 	}
 }

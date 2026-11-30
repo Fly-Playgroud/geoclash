@@ -121,6 +121,12 @@ type Controller struct {
 	Secret string `yaml:"secret"`
 }
 
+// ExitCheck 配置当前节点出口监测。
+type ExitCheck struct {
+	Interval Duration `yaml:"interval"` // 实测当前节点出口的间隔；0 表示关闭
+	Group    string   `yaml:"group"`    // rule 模式下解析选择链的起点分组；为空时自动选择
+}
+
 type Verge struct {
 	WriteScript bool `yaml:"write-script"`
 	HotReload   bool `yaml:"hot-reload"`
@@ -148,6 +154,7 @@ type Config struct {
 	AutoSwitch    string     `yaml:"auto-switch"`
 	Controller    Controller `yaml:"controller"`
 	Verge         Verge      `yaml:"verge"`
+	ExitCheck     ExitCheck  `yaml:"exit-check"`
 
 	// 以下为校验后填充的字段
 	ExcludeRe       []*regexp.Regexp `yaml:"-"`
@@ -179,6 +186,7 @@ func Default() *Config {
 		AttachTo:     AttachTo{Mode: AttachAuto},
 		AutoSwitch:   SwitchOnce,
 		Verge:        Verge{WriteScript: true, HotReload: true},
+		ExitCheck:    ExitCheck{Interval: Duration(5 * time.Minute)},
 	}
 }
 
@@ -285,6 +293,9 @@ func (c *Config) normalize() error {
 	}
 	if c.WatchDebounce.D() < 0 || c.WatchDebounce.D() > 5*time.Minute {
 		return errors.New("watch-debounce 只能在 0 到 5m 之间")
+	}
+	if d := c.ExitCheck.Interval.D(); d < 0 || (d > 0 && d < time.Minute) {
+		return errors.New("exit-check.interval 只能为 0（关闭）或不小于 1m")
 	}
 	if c.Probe.Concurrency <= 0 {
 		c.Probe.Concurrency = 1

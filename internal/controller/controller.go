@@ -11,22 +11,42 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // Proxy 是 GET /proxies 返回的一项（节点或分组）。
 type Proxy struct {
-	Name string   `json:"name"`
-	Type string   `json:"type"`
-	Now  string   `json:"now"`
-	All  []string `json:"all"`
+	Name    string   `json:"name"`
+	Type    string   `json:"type"`
+	Now     string   `json:"now"`
+	All     []string `json:"all"`
+	Fixed   string   `json:"fixed"`   // url-test / fallback 组手动固定的成员；未固定时为空
+	TestURL string   `json:"testUrl"` // 分组的测速地址
 }
+
+// Mode 是内核的代理模式（GET /configs 的 mode）。
+type Mode string
+
+// 内核代理模式的取值。
+const (
+	ModeRule   Mode = "rule"
+	ModeGlobal Mode = "global"
+	ModeDirect Mode = "direct"
+)
+
+const (
+	// GlobalGroup 是内核内置的全局模式选择组。
+	GlobalGroup = "GLOBAL"
+	// TypeSelector 是 select 分组的类型名（Proxy.Type）。
+	TypeSelector = "Selector"
+)
 
 // IsGroup 判断是否为会选择成员的分组。
 func (p Proxy) IsGroup() bool {
 	switch p.Type {
-	case "Selector", "URLTest", "Fallback", "LoadBalance", "Relay", "Smart":
+	case TypeSelector, "URLTest", "Fallback", "LoadBalance", "Relay", "Smart":
 		return true
 	}
 	return false
@@ -151,6 +171,39 @@ func (c *Client) Proxies(ctx context.Context) (map[string]Proxy, error) {
 // Select 把 select 分组切换到指定成员。
 func (c *Client) Select(ctx context.Context, group, member string) error {
 	return c.do(ctx, http.MethodPut, "/proxies/"+url.PathEscape(group), map[string]string{"name": member}, nil)
+}
+
+// Unfix 解除 url-test / fallback 组的手动固定，恢复自动选择；对 select 组内核会返回错误。
+func (c *Client) Unfix(ctx context.Context, group string) error {
+	return c.do(ctx, http.MethodDelete, "/proxies/"+url.PathEscape(group), nil, nil)
+}
+
+// Mode 返回内核当前的代理模式（ModeRule / ModeGlobal / ModeDirect）。
+func (c *Client) Mode(ctx context.Context) (Mode, error) {
+	var r struct {
+		Mode string `json:"mode"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/configs", nil, &r); err != nil {
+		return "", err
+	}
+	return Mode(strings.ToLower(r.Mode)), nil
+}
+
+// maxDelayTimeout 是内核 delay 接口允许的最大超时：timeout 参数按 int16 毫秒解析。
+const maxDelayTimeout = 32767 * time.Millisecond
+
+// Delay 让内核经由 name（节点或分组）请求 testURL 并返回延迟（毫秒）。
+// timeout 超过内核允许的上限时按上限处理；超时或不可用时返回错误。
+func (c *Client) Delay(ctx context.Context, name, testURL string, timeout time.Duration) (int, error) {
+	timeout = min(timeout, maxDelayTimeout)
+	q := url.Values{"url": {testURL}, "timeout": {strconv.Itoa(int(timeout.Milliseconds()))}}
+	var r struct {
+		Delay int `json:"delay"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/proxies/"+url.PathEscape(name)+"/delay?"+q.Encode(), nil, &r); err != nil {
+		return 0, err
+	}
+	return r.Delay, nil
 }
 
 // RefreshProvider 让内核立即重新拉取 proxy-provider。
