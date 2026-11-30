@@ -11,6 +11,8 @@ import (
 
 // IslandService 是绑定给前端的服务（前端以 "main.IslandService.<方法>" 调用）。
 // 它只转发 geoclash 本地接口并控制窗口大小，不包含业务逻辑。
+// 持有 mu 时会调用 place，而 Wails 的窗口操作同步等待主线程执行完毕：
+// 不得在主线程回调（窗口事件、托盘菜单等）中调用需要 mu 的方法，否则会死锁。
 type IslandService struct {
 	client *geoclashClient
 	app    *application.App
@@ -28,6 +30,28 @@ func (s *IslandService) attach(w *application.WebviewWindow, g geometry) {
 	defer s.mu.Unlock()
 	s.window, s.geo, s.expanded = w, g, false
 	place(w, g.frame(false))
+}
+
+// relayout 应用新布局并按当前的收起 / 展开状态重新定位窗口，再发出 layoutEvent 通知前端更新尺寸；
+// 窗口未就绪或布局未变化时不操作。
+func (s *IslandService) relayout(g geometry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.window == nil || g == s.geo {
+		return
+	}
+	s.geo = g
+	place(s.window, g.frame(s.expanded))
+	s.app.Event.Emit(layoutEvent)
+}
+
+// watchScreen 在屏幕参数变化后按主屏幕重新计算布局并重新定位岛，直到 ctx 结束。
+func (s *IslandService) watchScreen(ctx context.Context) {
+	onScreenChange(ctx, s.app, func() {
+		if g, ok := screenGeometry(s.app); ok {
+			s.relayout(g)
+		}
+	})
 }
 
 // place 移动并缩放窗口：先改大小再定位。不用 SetBounds：macOS 上它先按旧高度换算位置再改大小，
@@ -88,6 +112,8 @@ func (s *IslandService) Resize(expanded bool, seq int) {
 const (
 	// hoverEvent 是通知前端鼠标进入 / 离开岛的事件名，数据为 bool。
 	hoverEvent = "island:hover"
+	// layoutEvent 是通知前端布局已变化的事件名，前端收到后重新读取 Layout。
+	layoutEvent = "island:layout"
 	// hoverPollInterval 是 macOS 上读取鼠标位置的间隔。
 	hoverPollInterval = 80 * time.Millisecond
 )

@@ -32,8 +32,9 @@ const (
 	exitDelayGrace = 2 * time.Second
 )
 
-// ErrGroupNotAllowed 表示请求切换的分组不是「🌍 实测国家」或当前节点所在的分组。
-var ErrGroupNotAllowed = errors.New("只能切换实测国家分组或当前节点所在的分组")
+// ErrGroupNotAllowed 表示请求切换的分组既不是 selector-name 分组，也不是当前节点所在的分组。
+// selectMember 返回的错误包装了它，并附带实际配置的分组名。
+var ErrGroupNotAllowed = errors.New("不允许切换分组")
 
 // ErrExitCheckDisabled 表示出口监测已关闭（exit-check.interval 为 0）。
 var ErrExitCheckDisabled = errors.New("出口监测已关闭（exit-check.interval 为 0）")
@@ -56,7 +57,7 @@ type ExitSample struct {
 type ExitStatus struct {
 	Enabled   bool         `json:"enabled"`
 	Chain     Chain        `json:"chain"`
-	Selector  *GroupState  `json:"selector,omitempty"` // 「🌍 实测国家」
+	Selector  *GroupState  `json:"selector,omitempty"` // selector-name 分组
 	Group     *GroupState  `json:"group,omitempty"`    // 链路末端节点所在的分组
 	Checking  bool         `json:"checking"`
 	History   []ExitSample `json:"history"` // 从旧到新，最后一条为最近一次实测
@@ -131,14 +132,14 @@ func (m *exitMonitor) requestCheck() error {
 }
 
 // selectMember 切换分组：member 非空时选择该成员（select 组切换、url-test / fallback 组固定），
-// 为空时解除 url-test / fallback 组的固定。只允许「🌍 实测国家」与当前节点所在的分组。
+// 为空时解除 url-test / fallback 组的固定。只允许 selector-name 分组与当前节点所在的分组。
 func (m *exitMonitor) selectMember(ctx context.Context, group, member string) error {
 	current := ""
 	if g := m.snapshot().Group; g != nil {
 		current = g.Name
 	}
 	if group == "" || group != m.cfg.SelectorName && group != current {
-		return ErrGroupNotAllowed
+		return groupNotAllowed(group, m.cfg.SelectorName, current)
 	}
 	ctl, err := m.ctl.get(ctx)
 	if err != nil {
@@ -159,6 +160,15 @@ func (m *exitMonitor) selectMember(ctx context.Context, group, member string) er
 	m.log.Printf("已切换分组：%s → %s", group, member)
 	_ = m.requestCheck() // 出口监测关闭时返回的 ErrExitCheckDisabled 无需处理
 	return nil
+}
+
+// groupNotAllowed 返回包装 ErrGroupNotAllowed 的错误，列出当前允许切换的分组名。
+func groupNotAllowed(group, selector, current string) error {
+	allowed := "「" + selector + "」"
+	if current != "" && current != selector {
+		allowed += "或「" + current + "」"
+	}
+	return fmt.Errorf("%w「%s」：只能切换%s", ErrGroupNotAllowed, group, allowed)
 }
 
 // loop 持续读取选择链；当前节点变化、到达实测间隔或收到触发请求时实测出口。直到 ctx 结束。
@@ -269,7 +279,7 @@ func (m *exitMonitor) readChain(ctx context.Context) (chainView, error) {
 	return chainView{ctl: ctl, proxies: proxies, chain: chain}, nil
 }
 
-// ownGroups 返回 geoclash 自有的分组名：实测分组与「🌍 实测国家」。
+// ownGroups 返回 geoclash 自有的分组名：各实测分组与 selector-name 分组。
 func (m *exitMonitor) ownGroups() map[string]bool {
 	own := map[string]bool{m.cfg.SelectorName: true}
 	for _, g := range m.appSnapshot().Plan.Groups {
@@ -357,8 +367,9 @@ func (a *App) ExitStatus() ExitStatus { return a.exit.snapshot() }
 // TriggerExitCheck 请求立即实测一次当前节点出口；出口监测关闭时返回 ErrExitCheckDisabled。
 func (a *App) TriggerExitCheck() error { return a.exit.requestCheck() }
 
-// SelectMember 切换「🌍 实测国家」或当前节点所在分组的成员；member 为空表示解除 url-test / fallback 组的固定。
-// 其他分组返回 ErrGroupNotAllowed。切换后立即重新读取选择链并实测出口。
+// SelectMember 切换 selector-name 分组或当前节点所在分组的成员；member 为空表示解除 url-test / fallback 组的固定。
+// 其他分组返回包装 ErrGroupNotAllowed 的错误（用 errors.Is 判断），错误信息中列出允许切换的分组名。
+// 切换后立即重新读取选择链并实测出口。
 func (a *App) SelectMember(ctx context.Context, group, member string) error {
 	return a.exit.selectMember(ctx, group, member)
 }

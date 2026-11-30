@@ -45,39 +45,91 @@ func TestBaseURL(t *testing.T) {
 
 func TestGeometry(t *testing.T) {
 	screen := application.Rect{X: 0, Y: 0, Width: 1512, Height: 982}
+	notchWork := application.Rect{Y: 38, Width: 1512, Height: 944}
 	tests := []struct {
 		name          string
-		goos          string
 		work          application.Rect
-		wantNotch     bool
+		notch         *notchArea
 		wantCollapsed application.Rect
+		wantGap       int
 	}{
-		{"macOS 刘海屏", "darwin", application.Rect{Y: 38, Width: 1512, Height: 944}, true,
-			application.Rect{X: 556, Y: 0, Width: 400, Height: 38}},
-		{"macOS 普通屏幕", "darwin", application.Rect{Y: 24, Width: 1512, Height: 958}, false,
-			application.Rect{X: 636, Y: 32, Width: 240, Height: 36}},
-		{"Windows", "windows", application.Rect{Y: 0, Width: 1512, Height: 934}, false,
-			application.Rect{X: 636, Y: 8, Width: 240, Height: 36}},
+		{"刘海屏", notchWork, &notchArea{Left: 661, Right: 851, Height: 37.5},
+			application.Rect{X: 561, Y: 0, Width: 390, Height: 38}, 190},
+		{"刘海宽度取偶数", notchWork, &notchArea{Left: 663.5, Right: 848, Height: 32},
+			application.Rect{X: 563, Y: 0, Width: 386, Height: 32}, 186},
+		{"刘海不在屏幕中央", notchWork, &notchArea{Left: 400, Right: 600, Height: 32},
+			application.Rect{X: 300, Y: 0, Width: 400, Height: 32}, 200},
+		{"超宽刘海时压缩两侧", notchWork, &notchArea{Left: 606, Right: 906, Height: 38},
+			application.Rect{X: 556, Y: 0, Width: 400, Height: 38}, 300},
+		{"无刘海、工作区在菜单栏下方", application.Rect{Y: 24, Width: 1512, Height: 958}, nil,
+			application.Rect{X: 636, Y: 32, Width: 240, Height: 36}, 0},
+		{"无刘海、工作区顶部为 0", application.Rect{Y: 0, Width: 1512, Height: 934}, nil,
+			application.Rect{X: 636, Y: 8, Width: 240, Height: 36}, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := newGeometry(tt.goos, screen, tt.work)
+			g := newGeometry(screen, tt.work, tt.notch)
+			if col := g.frame(false); col != tt.wantCollapsed || g.layout.NotchGap != tt.wantGap {
+				t.Errorf("layout = %+v, collapsed = %+v", g.layout, col)
+			}
+			checkGeometryInvariants(t, g)
+		})
+	}
+}
+
+// checkGeometryInvariants 检查任何屏幕上都必须成立的布局约束。
+func checkGeometryInvariants(t *testing.T, g geometry) {
+	t.Helper()
+	exp, col, l := g.frame(true), g.frame(false), g.layout
+	// 展开与收起共用水平中心与顶边
+	if exp.Width != expandedSize.W || exp.Y != col.Y || exp.X+exp.Width/2 != col.X+col.Width/2 {
+		t.Errorf("expanded = %+v, collapsed = %+v", exp, col)
+	}
+	// 前端完全依赖 Layout 设置尺寸，必须与窗口实际大小一致
+	if l.CollapsedWidth != col.Width || l.CollapsedHeight != col.Height ||
+		l.ExpandedWidth != expandedSize.W || l.ExpandedHeight != expandedSize.H {
+		t.Errorf("layout 与窗口尺寸不一致：%+v", l)
+	}
+	if l.Notch && l.TopInset != col.Height {
+		t.Errorf("刘海屏的顶部避让高度应等于收起高度：%+v", l)
+	}
+	// 收起尺寸不能超过窗口创建尺寸（展开尺寸），见 newIslandWindow
+	if col.Width > expandedSize.W || col.Height > expandedSize.H {
+		t.Errorf("收起尺寸 %+v 超过创建尺寸 %+v", col, expandedSize)
+	}
+}
+
+func TestGeometryFromCocoa(t *testing.T) {
+	frame := nsRect{W: 1512, H: 982}
+	visible := nsRect{Origin: nsPoint{Y: 0}, W: 1512, H: 944} // 菜单栏 38pt，程序坞自动隐藏
+	tests := []struct {
+		name          string
+		c             cocoaScreen
+		wantNotch     bool
+		wantCollapsed application.Rect
+	}{
+		{"刘海屏", cocoaScreen{Frame: frame, Visible: visible, SafeTop: 38,
+			Left: nsRect{W: 661, H: 38}, Right: nsRect{Origin: nsPoint{X: 851}, W: 661, H: 38}},
+			true, application.Rect{X: 561, Y: 0, Width: 390, Height: 38}},
+		{"系统不支持刘海接口", cocoaScreen{Frame: frame, Visible: visible}, false,
+			application.Rect{X: 636, Y: 46, Width: 240, Height: 36}},
+		{"无刘海：安全区顶部为 0", cocoaScreen{Frame: frame, Visible: visible,
+			Left: nsRect{W: 661, H: 38}, Right: nsRect{Origin: nsPoint{X: 851}, W: 661, H: 38}},
+			false, application.Rect{X: 636, Y: 46, Width: 240, Height: 36}},
+		{"无刘海：两侧区域为空", cocoaScreen{Frame: frame, Visible: visible, SafeTop: 24}, false,
+			application.Rect{X: 636, Y: 46, Width: 240, Height: 36}},
+		{"两侧区域重叠", cocoaScreen{Frame: frame, Visible: visible, SafeTop: 38,
+			Left: nsRect{W: 900, H: 38}, Right: nsRect{Origin: nsPoint{X: 800}, W: 712, H: 38}},
+			false, application.Rect{X: 636, Y: 46, Width: 240, Height: 36}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := geometryFromCocoa(tt.c)
 			if g.layout.Notch != tt.wantNotch || g.frame(false) != tt.wantCollapsed {
 				t.Errorf("layout = %+v, collapsed = %+v", g.layout, g.frame(false))
 			}
-			exp := g.frame(true)
-			if exp.Width != expandedSize.W || exp.Y != tt.wantCollapsed.Y || exp.X != (screen.Width-expandedSize.W)/2 {
-				t.Errorf("expanded = %+v", exp)
-			}
-			// 前端完全依赖 Layout 设置尺寸，必须与窗口实际大小一致
-			l := g.layout
-			if l.CollapsedWidth != g.frame(false).Width || l.CollapsedHeight != g.frame(false).Height ||
-				l.ExpandedWidth != expandedSize.W || l.ExpandedHeight != expandedSize.H || l.Notch != (l.NotchGap > 0) {
-				t.Errorf("layout 与窗口尺寸不一致：%+v", l)
-			}
-			// 收起尺寸不能超过窗口创建尺寸（展开尺寸），见 newIslandWindow
-			if c := g.frame(false); c.Width > expandedSize.W || c.Height > expandedSize.H {
-				t.Errorf("收起尺寸 %+v 超过创建尺寸 %+v", c, expandedSize)
+			if g.screen != (application.Rect{Width: 1512, Height: 982}) {
+				t.Errorf("screen = %+v", g.screen)
 			}
 		})
 	}

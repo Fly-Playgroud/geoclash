@@ -5,6 +5,8 @@ import { Call, Events } from "/wails/runtime.js";
 const SERVICE = "main.IslandService";
 /** Go 端在 macOS 上检测到鼠标进入 / 离开岛时发出的事件（见 service.go watchHover）。 */
 const HOVER_EVENT = "island:hover";
+/** Go 端在屏幕参数变化、布局更新后发出的事件（见 service.go relayout）。 */
+const LAYOUT_EVENT = "island:layout";
 const POLL_BUSY_MS = 1000;
 const POLL_IDLE_MS = 2000;
 const COLLAPSE_DELAY_MS = 300;
@@ -429,6 +431,8 @@ function setHover(inside) {
 island.addEventListener("mouseenter", () => setHover(true));
 island.addEventListener("mouseleave", () => setHover(false));
 Events.On(HOVER_EVENT, (ev) => setHover(Boolean(ev.data)));
+// 读取失败时由下一次轮询中的 applyLayout 重试
+Events.On(LAYOUT_EVENT, () => applyLayout().catch(() => {}));
 $("members").addEventListener("mousedown", () => {
   picking = true;
 });

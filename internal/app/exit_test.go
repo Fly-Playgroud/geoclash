@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,6 +174,35 @@ func TestWalkChain(t *testing.T) {
 		path, end := walkChain(proxies, tt.start)
 		if !reflect.DeepEqual(path, tt.wantPath) || end != tt.wantEnd {
 			t.Errorf("walkChain(%q) = %v, %s；期望 %v, %s", tt.start, path, end, tt.wantPath, tt.wantEnd)
+		}
+	}
+}
+
+func TestSelectMemberRejectsOtherGroups(t *testing.T) {
+	cfg := config.Default()
+	cfg.SelectorName = "Exit Country"
+	m := newExitMonitor(exitDeps{cfg: cfg})
+	m.update(func(s *ExitStatus) { s.Group = &GroupState{Name: "🇯🇵 JP"} })
+	err := m.selectMember(context.Background(), "Streaming", "a")
+	if !errors.Is(err, ErrGroupNotAllowed) {
+		t.Fatalf("err = %v，期望 ErrGroupNotAllowed", err)
+	}
+	for _, want := range []string{"Streaming", "Exit Country", "🇯🇵 JP"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("错误信息应包含实际分组名 %q：%v", want, err)
+		}
+	}
+}
+
+func TestGroupNotAllowedMessage(t *testing.T) {
+	tests := []struct{ selector, current, want string }{
+		{"Exit Country", "🇯🇵 JP", "不允许切换分组「x」：只能切换「Exit Country」或「🇯🇵 JP」"},
+		{"Exit Country", "", "不允许切换分组「x」：只能切换「Exit Country」"},
+		{"Exit Country", "Exit Country", "不允许切换分组「x」：只能切换「Exit Country」"},
+	}
+	for _, tt := range tests {
+		if got := groupNotAllowed("x", tt.selector, tt.current).Error(); got != tt.want {
+			t.Errorf("groupNotAllowed(%q, %q) = %q，期望 %q", tt.selector, tt.current, got, tt.want)
 		}
 	}
 }

@@ -61,14 +61,15 @@ func run(configPath string) error {
 	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		// 等待屏幕信息期间不能阻塞事件回调：某些平台在主线程上分发启动事件，而屏幕信息在另一个启动回调中填充
 		go func() {
-			screen := waitPrimaryScreen(app)
-			if screen == nil {
+			g, ok := waitScreenGeometry(app)
+			if !ok {
 				app.Logger.Error("无法获取主屏幕信息")
 				return
 			}
-			svc.attach(window, newGeometry(runtime.GOOS, screen.Bounds, screen.WorkArea))
+			svc.attach(window, g)
 			window.Show()
 			keepWindowLevel(window)
+			go svc.watchScreen(app.Context())
 			svc.watchHover(app.Context())
 		}()
 	})
@@ -121,16 +122,15 @@ func newIslandWindow(app *application.App) *application.WebviewWindow {
 // screenWait 是启动时等待屏幕信息就绪的最长时间。
 const screenWait = 5 * time.Second
 
-// waitPrimaryScreen 等待并返回主屏幕信息；超时返回 nil。
-// Wails 在另一个启动事件回调中缓存屏幕信息，与 ApplicationStarted 的先后顺序不确定，
-// 而 ScreenManager.GetPrimary 只读取缓存。
-func waitPrimaryScreen(app *application.App) *application.Screen {
+// waitScreenGeometry 等待主屏幕信息就绪并计算布局；超时返回 false。
+// Wails 在另一个启动事件回调中缓存屏幕信息，与 ApplicationStarted 的先后顺序不确定。
+func waitScreenGeometry(app *application.App) (geometry, bool) {
 	for end := time.Now().Add(screenWait); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-		if s := app.Screen.GetPrimary(); s != nil {
-			return s
+		if g, ok := screenGeometry(app); ok {
+			return g, true
 		}
 	}
-	return nil
+	return geometry{}, false
 }
 
 // writePID 把当前进程的 pid 写入数据目录，供 geoclash stop / uninstall 停止灵动岛。

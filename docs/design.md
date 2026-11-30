@@ -723,13 +723,13 @@ island/                       灵动岛 geoclash-island（独立 Go module，Wai
 | 当前出口 | 当前实际使用的节点，**每 5 分钟实测一次**它的出口 IP / 国家 / 城市；保留最近 12 次结果，IP 变化处高亮 |
 | 检测进度 | 完整检测或增量检测进行中时显示「已测 / 总数」，结束后显示上一轮摘要 |
 | 延迟与健康 | 当前节点延迟（经内核测速）、geoclash 与内核的连接状态、notices |
-| 快捷操作 | 切换国家（「🌍 实测国家」的成员）、在当前国家组内固定节点或恢复自动、立即检测、重测出口、打开状态页 |
+| 快捷操作 | 切换国家（selector-name 分组的成员，默认分组名为「🌍 实测国家」）、在当前国家组内固定节点或恢复自动、立即检测、重测出口、打开状态页 |
 
 ### 17.2 架构
 
 ```
 geoclash（无 CGO）                              geoclash-island（独立进程，Wails v3，同样无 CGO）
- ├─ 出口监测：每 exit-check.interval 一次        ├─ 无边框、透明、置顶、主屏幕顶部居中
+ ├─ 出口监测：每 exit-check.interval 一次        ├─ 无边框、透明、置顶、位于主屏幕顶部
  ├─ 检测进度计数                                 ├─ 不出现在 Dock / 任务栏；系统托盘：显示/隐藏、打开状态页、退出
  └─ GET  /api/island                ◄───────────── 轮询（检测中 1 秒，空闲 2 秒）
     POST /api/select、/api/exit-check、/api/refresh ◄── 快捷操作（带 X-Geoclash 头）
@@ -746,7 +746,7 @@ geoclash（无 CGO）                              geoclash-island（独立进�
 | 模式 | 起点 |
 |---|---|
 | `global` | `GLOBAL` |
-| `rule` | 配置 `exit-check.group`；留空时取 `GLOBAL.all` 中第一个 Selector 组（排除 geoclash 自己的实测分组与「🌍 实测国家」），通常就是订阅的主分组（如「节点选择」）。`GLOBAL.all` 的顺序为内置策略、节点、按配置文件顺序排列的分组 |
+| `rule` | 配置 `exit-check.group`；留空时取 `GLOBAL.all` 中第一个 Selector 组（排除 geoclash 自己的实测分组与 selector-name 分组），通常就是订阅的主分组（如「节点选择」）。`GLOBAL.all` 的顺序为内置策略、节点、按配置文件顺序排列的分组 |
 | `direct` | 不解析，岛上显示「直连模式」 |
 
 从起点沿 `now` 逐级向下，直到不是分组的叶子节点。遇到内置策略（DIRECT / REJECT 等）或环路时停止，结果标记为对应状态。`GET /proxies` 不包含 proxy-provider 中的节点（实测分组的节点都来自 provider），因此分组的 `now` 不在其中时视为到达节点；只有起点不存在才视为解析失败。
@@ -764,16 +764,16 @@ geoclash（无 CGO）                              geoclash-island（独立进�
 
 | 接口 | 说明 |
 |---|---|
-| `GET /api/island` | 聚合视图：是否检测中与进度、上一轮摘要、`exit`（是否启用、内核模式与选择链、「🌍 实测国家」当前选择与成员、当前节点所在分组的成员与固定状态、出口实测历史及国家显示名）、各实测分组的节点数、notices |
-| `POST /api/select` | `{"group": "...", "member": "..."}`：切换 select 组或固定 url-test / fallback 组；`member` 为空表示解除固定（`DELETE /proxies/{group}`）。只允许「🌍 实测国家」与当前节点所在的分组，其他分组返回 400 |
+| `GET /api/island` | 聚合视图：是否检测中与进度、上一轮摘要、`exit`（是否启用、内核模式与选择链、selector-name 分组的当前选择与成员、当前节点所在分组的成员与固定状态、出口实测历史及国家显示名）、各实测分组的节点数、notices |
+| `POST /api/select` | `{"group": "...", "member": "..."}`：切换 select 组或固定 url-test / fallback 组；`member` 为空表示解除固定（`DELETE /proxies/{group}`）。只允许 selector-name 分组与当前节点所在的分组，其他分组返回 400，错误信息中列出允许的分组名 |
 | `POST /api/exit-check` | 立即重测当前节点出口；出口监测关闭（`exit-check.interval: 0`）时返回 409 |
 
 控制接口沿用第 6 节的 Host 校验与 `X-Geoclash` 请求头校验。
 
 ### 17.6 窗口行为
 
-- 收起：约 240×36 的胶囊（刘海屏为 400×菜单栏高度，中间让出刘海），显示国旗与国家、延迟或检测进度、状态点（绿：正常；黄：检测中；红：异常 / geoclash 未运行 / 内核不可用）。
-- 鼠标悬停时展开（约 400×280），离开后收起；出口 IP 变化或一轮检测完成时自动展开 4 秒。窗口尺寸由 Go 端计算并通过 `Layout` 下发给前端。
+- 收起：约 240×36 的胶囊；macOS 刘海屏上以刘海为中心、高度与刘海一致，中间让出刘海，两侧各 100pt 显示内容（总宽不超过展开宽度，刘海特别宽时压缩两侧）。刘海的位置与大小从系统读取（`NSScreen` 的 `safeAreaInsets`、`auxiliaryTopLeftArea` / `auxiliaryTopRightArea`，macOS 12+），没有刘海或系统不支持时按普通屏幕处理。显示国旗与国家、延迟或检测进度、状态点（绿：正常；黄：检测中；红：异常 / geoclash 未运行 / 内核不可用）。
+- 鼠标悬停时展开（约 400×280），离开后收起；出口 IP 变化或一轮检测完成时自动展开 4 秒。窗口尺寸由 Go 端计算并通过 `Layout` 下发给前端；插拔显示器、修改分辨率或更换主屏幕后重新计算布局、重新定位窗口，并以 `island:layout` 事件通知前端。
 - 出口实测失败时，出口行显示简短原因（DNS 解析失败、请求超时等，完整错误在悬停提示中）和上一次成功的出口 IP；实测失败或节点切换后尚未实测时，位置沿用当前节点上一次成功实测的国家。非订阅节点只显示「非订阅节点，无法实测出口」，不视为异常。
 - 窗口大小始终等于岛的大小，岛外的点击不会被拦截。
 - Wails v3 已知问题 #4937：macOS 上透明无边框窗口放大到超过创建尺寸后会丢失鼠标事件。因此按展开后的最大尺寸创建窗口，再立即缩小为胶囊，之后的展开不会超过创建尺寸。
@@ -804,8 +804,8 @@ exit-check:
 
 1. `GET /api/island` 返回 17.5 所列字段；geoclash 运行期间每 `exit-check.interval` 实测一次当前节点出口，日志可见。
 2. global / rule / direct 三种模式下选择链解析正确；rule 模式下未配置 `exit-check.group` 时自动选到主分组。
-3. 在岛上切换国家后，Clash 客户端中「🌍 实测国家」的选择同步变化，并立即重测出口；固定 / 恢复自动对 url-test 组生效。
-4. 灵动岛位于主屏幕顶部居中、置顶、不出现在 Dock / 任务栏；悬停展开与收起反复 20 次以上鼠标事件正常。
+3. 在岛上切换国家后，Clash 客户端中 selector-name 分组的选择同步变化，并立即重测出口；固定 / 恢复自动对 url-test 组生效。
+4. 灵动岛位于主屏幕顶部（刘海屏上以刘海为中心，其他屏幕水平居中）、置顶、不出现在 Dock / 任务栏；悬停展开与收起反复 20 次以上鼠标事件正常。
 5. geoclash 停止后岛上显示「geoclash 未运行」，恢复后自动恢复显示。
 6. `install` / `status` / `uninstall` 正确处理灵动岛的自启条目与进程；主程序仍以 `CGO_ENABLED=0` 交叉编译 6 个平台。
 
@@ -826,6 +826,8 @@ exit-check:
 | Wails 退出时直接结束进程，`defer` 不执行，pid 文件残留 | 在 `OnShutdown` 中删除 |
 | macOS：未启用 `private_mac_apis` 时 Wails 不设置 WKWebView 透明（没有公开 API），WebView 在整个窗口铺白色背景，岛的圆角外侧及展开 / 收起过程中岛以外的区域显示为白色 | 构建时加 `private_mac_apis` tag（通过私有 KVC 键 `drawsBackground` 关闭 WebView 背景，只影响 macOS，不能上架 App Store）；`island/tagguard_darwin.go` 使缺少该 tag 的 macOS 构建直接失败 |
 | 尺寸由 Go 端下发后，若初始尺寸依赖 CSS 过渡，显示器休眠时 WebKit 暂停动画，岛停在 0 尺寸 | 首次应用布局时不启用过渡，提交样式后再开启 |
+| 刘海宽度、高度因机型而异，用菜单栏高度判断刘海、按固定宽度留空在其他机型上会错位 | 从 `NSScreen` 读取刘海两侧的可用区域与安全区顶部，岛以刘海为中心 |
+| 只在启动时定位一次，插拔显示器、修改分辨率或更换主屏幕后位置错误 | macOS 监听 `ApplicationDidChangeScreenParameters`，并在同一次主线程调用中直接从 `NSScreen` 读取边界、工作区与刘海（Wails 的屏幕缓存在同一事件中刷新，与本程序回调的先后不确定）；Windows / Linux 上 Wails 刷新缓存但不对外发出事件，每 2 秒读取一次缓存。布局变化时重新定位窗口并通知前端 |
 
 验证（macOS 刘海屏，真实的 Verge 订阅，独立端口的测试实例，未修改 Verge 配置与分组选择）：
 

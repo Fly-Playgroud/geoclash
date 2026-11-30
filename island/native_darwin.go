@@ -32,9 +32,6 @@ func applyWindowLevel(w *application.WebviewWindow) {
 	})
 }
 
-// nsPoint 对应 Cocoa 的 NSPoint（CGFloat 在 64 位平台为 float64）。
-type nsPoint struct{ X, Y float64 }
-
 var selMouseLocation = objc.RegisterName("mouseLocation")
 
 // cursorPosition 返回鼠标在 Wails 坐标系中的位置（逻辑点，Y 向下，原点为主屏幕左上角）。
