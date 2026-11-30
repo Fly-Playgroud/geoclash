@@ -1,8 +1,8 @@
 // pack 把发布文件打成 .tar.gz 或 .zip，并显式设置文件权限（程序 0755，其余 0644），
 // 不依赖系统的 tar / zip，也不受构建平台文件系统权限的影响（例如在 Windows 上打 macOS / Linux 的包）。
 //
-// 用法：go run ./scripts/pack <输出文件> <包内目录名> <程序源路径>:<包内程序名> [其他文件…]
-// 输出文件以 .zip 结尾时打 zip，否则打 tar.gz。
+// 用法：go run ./scripts/pack <输出文件> <包内目录名> <程序源路径>:<包内程序名> [<程序源路径>:<包内程序名>…] [其他文件…]
+// 形如 <源路径>:<包内名> 的参数为程序（可以有多个），其余为普通文件。输出文件以 .zip 结尾时打 zip，否则打 tar.gz。
 package main
 
 import (
@@ -25,17 +25,20 @@ type entry struct {
 
 func main() {
 	if len(os.Args) < 4 {
-		fmt.Fprintln(os.Stderr, "用法：pack <输出文件> <包内目录名> <程序源路径>:<包内程序名> [其他文件…]")
+		fmt.Fprintln(os.Stderr, "用法：pack <输出文件> <包内目录名> <程序源路径>:<包内程序名> [<程序源路径>:<包内程序名>…] [其他文件…]")
 		os.Exit(2)
 	}
 	out, dir := os.Args[1], os.Args[2]
-	src, name, ok := strings.Cut(os.Args[3], ":")
-	if !ok {
+	if _, _, ok := programArg(os.Args[3]); !ok {
 		fail(fmt.Errorf("程序参数应为 <源路径>:<包内程序名>，实际为 %q", os.Args[3]))
 	}
-	entries := []entry{{src: src, name: name, mode: 0o755}}
-	for _, f := range os.Args[4:] {
-		entries = append(entries, entry{src: f, name: filepath.Base(f), mode: 0o644})
+	var entries []entry
+	for _, f := range os.Args[3:] {
+		if src, name, ok := programArg(f); ok {
+			entries = append(entries, entry{src: src, name: name, mode: 0o755})
+		} else {
+			entries = append(entries, entry{src: f, name: filepath.Base(f), mode: 0o644})
+		}
 	}
 	var err error
 	if strings.HasSuffix(out, ".zip") {
@@ -46,6 +49,12 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
+}
+
+// programArg 解析 <源路径>:<包内程序名>；冒号前只有一个字符时视为 Windows 盘符路径，不是程序参数。
+func programArg(arg string) (src, name string, ok bool) {
+	src, name, ok = strings.Cut(arg, ":")
+	return src, name, ok && len(src) > 1 && name != ""
 }
 
 func fail(err error) {

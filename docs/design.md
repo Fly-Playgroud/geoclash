@@ -1,11 +1,12 @@
 # geoclash 设计方案
 
-> 状态：v3，已实现（实现过程中的调整见第 16 节）
-> 日期：2026-11-22
+> 状态：v4，已实现（实现过程中的调整见第 16 节）
+> 日期：2026-11-30
 >
 > 变更记录：
 > - v2：跨平台、内置开机自启、自动发现 Clash 配置、countries 取值规则、controller 自动发现（命名管道 / unix socket）
 > - v3：节点名包含城市和出口 IP 尾段；countries 默认自动模式；脚本自动写入全局扩展脚本并与已有脚本串联；国家集合变化时热重载（附防裸连分析）；通用的挂接与跟随规则（7.4）；第 15 节决策记录
+> - v4：当前节点出口监测（每 5 分钟实测当前节点出口）；检测进度；灵动岛浮窗 geoclash-island（第 17 节）
 
 ## 1. 背景与需求
 
@@ -606,10 +607,12 @@ internal/store                检测结果与城市缓存，持久化为 JSON
 internal/server               HTTP：provider / 状态页 / 控制接口 / 脚本
 internal/controller           mihomo REST 客户端（TCP / 命名管道 / unix socket）
 internal/verge                脚本区块生成、写入与移除、goja 执行、热重载
-internal/autostart            开机自启（autostart_windows.go / _darwin.go / _linux.go）
+internal/autostart            开机自启（autostart_windows.go / _darwin.go / _linux.go，autostart_unix.go 放 Unix 公共部分）
+internal/proc                 按 pid 识别并停止进程（核对程序名，防止 pid 复用），用于停止灵动岛
 internal/console              Windows AttachConsole（其他平台为空实现）
 docs/                         设计文档
-scripts/build.sh              多平台交叉编译（输出到 dist/）
+scripts/build.sh              多平台交叉编译 geoclash 与灵动岛并打包（输出到 dist/）
+island/                       灵动岛 geoclash-island（独立 Go module，Wails v3 purego 后端，见第 17 节）
 ```
 
 依赖：
@@ -708,3 +711,127 @@ scripts/build.sh              多平台交叉编译（输出到 dist/）
 - **部署中发现并修正**：GLOBAL（内核内置的全局模式选择组）包含所有分组，曾被纳入首次切换判断；已排除（0.1.1）。
 - **已知现象**：使用系统 DNS 且 Verge 为 fake-ip 模式时，域名已失效的节点会拿到假 IP，需要等握手超时才判定失败，一轮检测约 70 秒（配置 `dns` 后约 25 秒）。不影响结果。
 - **已验证：Verge 更新订阅不会恢复旧选择**。Verge 在 `profiles.yaml` 中记录的各分组选择（某分组 → 某个原节点）不会因 geoclash 通过 controller 切换而更新；但在 Verge 中更新订阅、重新生成配置后，已跟随的分组仍然指向 selector-name 分组，旧记录没有被应用。重新生成的运行时配置由 Verge 执行全局脚本中的 geoclash 区块得到，实测分组照常加载节点。
+
+## 17. 灵动岛（geoclash-island）
+
+### 17.1 目标
+
+在屏幕顶部常驻一个灵动岛样式的浮窗，不必打开状态页或 Clash 客户端就能看到并操作：
+
+| 内容 | 说明 |
+|---|---|
+| 当前出口 | 当前实际使用的节点，**每 5 分钟实测一次**它的出口 IP / 国家 / 城市；保留最近 12 次结果，IP 变化处高亮 |
+| 检测进度 | 完整检测或增量检测进行中时显示「已测 / 总数」，结束后显示上一轮摘要 |
+| 延迟与健康 | 当前节点延迟（经内核测速）、geoclash 与内核的连接状态、notices |
+| 快捷操作 | 切换国家（「🌍 实测国家」的成员）、在当前国家组内固定节点或恢复自动、立即检测、重测出口、打开状态页 |
+
+### 17.2 架构
+
+```
+geoclash（无 CGO）                              geoclash-island（独立进程，Wails v3，同样无 CGO）
+ ├─ 出口监测：每 exit-check.interval 一次        ├─ 无边框、透明、置顶、主屏幕顶部居中
+ ├─ 检测进度计数                                 ├─ 不出现在 Dock / 任务栏；系统托盘：显示/隐藏、打开状态页、退出
+ └─ GET  /api/island                ◄───────────── 轮询（检测中 1 秒，空闲 2 秒）
+    POST /api/select、/api/exit-check、/api/refresh ◄── 快捷操作（带 X-Geoclash 头）
+```
+
+- 灵动岛是仓库内的**独立 Go module**（`island/`），只通过 HTTP 访问 geoclash，不 import `geoclash/internal/*`。它使用 Wails v3 的 purego 后端（`CGO_ENABLED=0 -tags purego,private_mac_apis`，后者见 17.11）：AppKit / WebKit / GTK 在运行时加载，与主程序一样可以在一台机器上交叉编译全部平台。独立 module 的原因是 Wails v3 要求 Go 1.26，而主程序保持 Go 1.23 兼容；同时 purego 在 Linux 上会让二进制动态链接 libc，不应影响主程序的静态二进制。
+- 业务逻辑全部在 geoclash；灵动岛的 Go 端把 `/api/island` 的 JSON 原样交给前端。
+- 灵动岛异常不影响 geoclash；geoclash 未运行时岛上显示「geoclash 未运行」。
+
+### 17.3 当前节点的解析（选择链）
+
+每次出口检测都从内核读取模式（`GET /configs` 的 `mode`）和全部分组（`GET /proxies`）：
+
+| 模式 | 起点 |
+|---|---|
+| `global` | `GLOBAL` |
+| `rule` | 配置 `exit-check.group`；留空时取 `GLOBAL.all` 中第一个 Selector 组（排除 geoclash 自己的实测分组与「🌍 实测国家」），通常就是订阅的主分组（如「节点选择」）。`GLOBAL.all` 的顺序为内置策略、节点、按配置文件顺序排列的分组 |
+| `direct` | 不解析，岛上显示「直连模式」 |
+
+从起点沿 `now` 逐级向下，直到不是分组的叶子节点。遇到内置策略（DIRECT / REJECT 等）或环路时停止，结果标记为对应状态。`GET /proxies` 不包含 proxy-provider 中的节点（实测分组的节点都来自 provider），因此分组的 `now` 不在其中时视为到达节点；只有起点不存在才视为解析失败。
+
+### 17.4 出口实测
+
+- 叶子节点按「实测名 → 节点」（`Plan.Names` 反查）或原名在检测结果中查找，找到后用其 mihomo 配置直接拨号（与完整检测使用同一个 `Prober`），得到出口 IP / 国家 / 城市。
+- 找不到（例如用户脚本注入的自建节点）时，出口显示为「非订阅节点，无法实测出口」，仍然测延迟。
+- 延迟：`GET /proxies/{叶子节点所在分组}/delay`，测试地址取该分组的 `test-url`（默认 `https://www.gstatic.com/generate_204`）。provider 中的节点不能直接经 controller 测速；对分组测速时内核经由它当前选中的节点拨号，结果即当前节点的延迟。
+- 当前节点变化（每 5 秒读取一次选择链）时立即实测；上次实测失败时 1 分钟后重试（启动时的首次实测常与完整检测同时进行而超时），否则按 `exit-check.interval`。
+- 历史只保存在内存中（最近 12 次）；每条记录标明 IP 是否与上一次不同。
+- 出口检测不持有检测轮次的锁，完整检测进行中也照常执行；切换节点后立即重测一次。
+
+### 17.5 接口
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/island` | 聚合视图：是否检测中与进度、上一轮摘要、`exit`（是否启用、内核模式与选择链、「🌍 实测国家」当前选择与成员、当前节点所在分组的成员与固定状态、出口实测历史及国家显示名）、各实测分组的节点数、notices |
+| `POST /api/select` | `{"group": "...", "member": "..."}`：切换 select 组或固定 url-test / fallback 组；`member` 为空表示解除固定（`DELETE /proxies/{group}`）。只允许「🌍 实测国家」与当前节点所在的分组，其他分组返回 400 |
+| `POST /api/exit-check` | 立即重测当前节点出口；出口监测关闭（`exit-check.interval: 0`）时返回 409 |
+
+控制接口沿用第 6 节的 Host 校验与 `X-Geoclash` 请求头校验。
+
+### 17.6 窗口行为
+
+- 收起：约 240×36 的胶囊（刘海屏为 400×菜单栏高度，中间让出刘海），显示国旗与国家、延迟或检测进度、状态点（绿：正常；黄：检测中；红：异常 / geoclash 未运行 / 内核不可用）。
+- 鼠标悬停时展开（约 400×280），离开后收起；出口 IP 变化或一轮检测完成时自动展开 4 秒。窗口尺寸由 Go 端计算并通过 `Layout` 下发给前端。
+- 出口实测失败时，出口行显示简短原因（DNS 解析失败、请求超时等，完整错误在悬停提示中）和上一次成功的出口 IP；实测失败或节点切换后尚未实测时，位置沿用当前节点上一次成功实测的国家。非订阅节点只显示「非订阅节点，无法实测出口」，不视为异常。
+- 窗口大小始终等于岛的大小，岛外的点击不会被拦截。
+- Wails v3 已知问题 #4937：macOS 上透明无边框窗口放大到超过创建尺寸后会丢失鼠标事件。因此按展开后的最大尺寸创建窗口，再立即缩小为胶囊，之后的展开不会超过创建尺寸。
+
+### 17.7 安装与自启
+
+- 发布包中同时包含 `geoclash` 与 `geoclash-island`。`geoclash install` 发现同目录下有 `geoclash-island` 时，一并复制、注册开机自启并启动；`uninstall` / `stop` 一并移除 / 停止；`status` 显示其状态。
+- 灵动岛的自启条目与 geoclash 分开：macOS 为独立的 LaunchAgent；Windows 为 `HKCU\...\Run` 下独立的值；Linux 一律写 XDG autostart（systemd user service 拿不到图形会话环境）。
+- 灵动岛把 pid 写入数据目录下的 `island.pid`，供 `stop` / `uninstall` 停止进程。
+
+### 17.8 配置
+
+```yaml
+exit-check:
+  interval: 5m   # 实测当前节点出口的间隔；0 关闭
+  group: ""      # rule 模式下解析选择链的起点分组；留空自动选择
+```
+
+### 17.9 平台边界
+
+| 平台 | 运行依赖 | 限制 |
+|---|---|---|
+| macOS | 无 | 窗口层级高于菜单栏，可盖住刘海区域 |
+| Windows | WebView2（Windows 10/11 自带） | 无 |
+| Linux | GTK 4 与 WebKitGTK 6.0（Debian 12 / Ubuntu 24.04 及以上） | 置顶取决于窗口管理器；Wayland 下无法定位窗口 |
+
+### 17.10 验收标准
+
+1. `GET /api/island` 返回 17.5 所列字段；geoclash 运行期间每 `exit-check.interval` 实测一次当前节点出口，日志可见。
+2. global / rule / direct 三种模式下选择链解析正确；rule 模式下未配置 `exit-check.group` 时自动选到主分组。
+3. 在岛上切换国家后，Clash 客户端中「🌍 实测国家」的选择同步变化，并立即重测出口；固定 / 恢复自动对 url-test 组生效。
+4. 灵动岛位于主屏幕顶部居中、置顶、不出现在 Dock / 任务栏；悬停展开与收起反复 20 次以上鼠标事件正常。
+5. geoclash 停止后岛上显示「geoclash 未运行」，恢复后自动恢复显示。
+6. `install` / `status` / `uninstall` 正确处理灵动岛的自启条目与进程；主程序仍以 `CGO_ENABLED=0` 交叉编译 6 个平台。
+
+### 17.11 实现记录
+
+| 问题 | 处理 |
+|---|---|
+| Wails v3.1 自带 purego 后端，6 个平台均可 `CGO_ENABLED=0` 交叉编译 | 改用 purego 后端，不再需要分平台 CI 构建（原方案为 cgo 后端 + CI 矩阵） |
+| Wails 内置的 `NotchWindow` 尺寸固定、只能整体滑入滑出 | 不使用；沿用它的 macOS 面板设置（NSPanel、不激活、PopUpMenu 层级、所有桌面空间、可覆盖全屏应用） |
+| macOS：Wails 在窗口首次成为 key window 时按 `AlwaysOnTop` 重设层级（Floating 或 Normal），覆盖指定的窗口层级，窗口被限制在菜单栏下方 | 通过原生 NSWindow（purego objc）重新设置为 NSPopUpMenuWindowLevel，并在每次成为 key window 后重设；macOS 不设置 `AlwaysOnTop` |
+| macOS：`SetBounds` 先按旧高度换算位置再改大小，改大小时保持左下角不变，窗口变矮后顶边下移 | 先 `SetSize` 再 `SetPosition` |
+| macOS：不激活应用的面板中 WKWebView 收不到鼠标移动事件，前端 `mouseenter` 不触发 | Go 端每 80ms 读取 `+[NSEvent mouseLocation]` 判断悬停并以事件通知前端；Windows / Linux 仍用 `mouseenter` |
+| macOS purego：AppKit 在应用启动后才 dlopen，包初始化时查不到 `NSEvent` 类 | 调用时再查找类 |
+| `ApplicationStarted` 与屏幕信息缓存在两个回调中处理，先后顺序不确定 | 启动时轮询等待主屏幕信息（最多 5 秒） |
+| `overflow: hidden` 的岛容器可以被 WebKit 滚动，内容更新后顶栏被滚出可见区域 | 改为 `overflow: clip` |
+| WebKit 会自动把焦点交给下拉框，用焦点判断「正在选择」导致永不收起、选项不更新 | 改为在下拉框上按下鼠标时置标记，选定或失焦时清除 |
+| 收起与展开的 Resize 请求可能交错到达，窗口停在错误的大小 | 前端递增序号，Go 端丢弃过期请求 |
+| Wails 退出时直接结束进程，`defer` 不执行，pid 文件残留 | 在 `OnShutdown` 中删除 |
+| macOS：未启用 `private_mac_apis` 时 Wails 不设置 WKWebView 透明（没有公开 API），WebView 在整个窗口铺白色背景，岛的圆角外侧及展开 / 收起过程中岛以外的区域显示为白色 | 构建时加 `private_mac_apis` tag（通过私有 KVC 键 `drawsBackground` 关闭 WebView 背景，只影响 macOS，不能上架 App Store）；`island/tagguard_darwin.go` 使缺少该 tag 的 macOS 构建直接失败 |
+| 尺寸由 Go 端下发后，若初始尺寸依赖 CSS 过渡，显示器休眠时 WebKit 暂停动画，岛停在 0 尺寸 | 首次应用布局时不启用过渡，提交样式后再开启 |
+
+验证（macOS 刘海屏，真实的 Verge 订阅，独立端口的测试实例，未修改 Verge 配置与分组选择）：
+
+- rule 模式下自动选到订阅的主分组，选择链解析为「主分组 → selector-name 分组 → 国家组 → 节点」，出口实测结果与节点名中的城市、IP 尾段一致；url-test 组的手动固定状态正确读出。
+- 内核自动切换到另一节点后，5 秒内重测出口并标记「IP 已变化」，灵动岛显示对应提示。
+- 灵动岛位于刘海处、层级 101、不出现在 Dock；悬停展开与收起连续 20 次全部正常。
+- `geoclash stop` 通过 pid 文件停止灵动岛，退出码 0，pid 文件被删除；`geoclash status` 显示灵动岛状态。
+- `scripts/build.sh` 交叉编译 6 个平台，发布包中两个程序权限均为 0755。
+- 未验证：Windows / Linux 实机运行；在岛上切换国家与节点（会改变正在使用的分组选择，仅有单元测试覆盖）。

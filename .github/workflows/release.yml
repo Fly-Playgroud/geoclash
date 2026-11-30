@@ -1,6 +1,7 @@
 name: Release
 
-# 推送 v* tag 时：测试 → 交叉编译 6 个平台并打包 → 创建 GitHub Release 并上传压缩包与 SHA256SUMS。
+# 推送 v* tag 时：测试 → 交叉编译 6 个平台并打包（含灵动岛）→ 创建 GitHub Release 并上传压缩包与 SHA256SUMS。
+# 灵动岛（island/）要求 Go 1.26，测试与构建时由 Go 自动下载对应工具链；主程序使用 go.mod 指定的版本。
 # 如果该 tag 的 Release 已经存在（例如手动创建过），只上传 / 覆盖附件，不改动发布说明。
 on:
   push:
@@ -23,6 +24,13 @@ jobs:
 
       - name: Test
         run: go test ./...
+
+      - name: Test island
+        working-directory: island
+        env:
+          CGO_ENABLED: "0"
+          GOTOOLCHAIN: auto
+        run: go test -tags purego,private_mac_apis ./...
 
       - name: Build and package
         run: bash scripts/build.sh "${GITHUB_REF_NAME}"

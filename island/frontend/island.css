@@ -1,0 +1,188 @@
+:root {
+  /* 尺寸、刘海间隙、顶部避让高度与形变时长由 island.js 按 Go 端下发的布局设置；窗口在设置前保持隐藏 */
+  --collapsed-w: 0px;
+  --collapsed-h: 0px;
+  --expanded-w: 0px;
+  --expanded-h: 0px;
+  --notch-gap: 0px;
+  --top-inset: 0px;
+  --morph-ms: 0ms;
+  --morph: var(--morph-ms) cubic-bezier(0.32, 0.72, 0, 1);
+  --fg: #f5f5f7;
+  --muted: #9a9aa0;
+  --ok: #30d158;
+  --busy: #ffd60a;
+  --bad: #ff453a;
+  --changed: #ff9f0a;
+}
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  font: 13px/1.4 -apple-system, "Segoe UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  color: var(--fg);
+}
+
+.island {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: var(--collapsed-w);
+  height: var(--collapsed-h);
+  box-sizing: border-box;
+  background: #000;
+  border-radius: calc(var(--collapsed-h) / 2);
+  /* clip 不形成滚动容器：hidden 的元素仍可被 WebKit 滚动（内容更新时会把顶栏滚出可见区域） */
+  overflow: clip;
+}
+
+/* 首次应用布局后才开启过渡：初始尺寸不能依赖动画，显示器休眠时 WebKit 会暂停动画推进 */
+.ready .island {
+  transition: width var(--morph), height var(--morph), border-radius var(--morph);
+}
+
+.island.expanded {
+  width: var(--expanded-w);
+  height: var(--expanded-h);
+  border-radius: 24px;
+}
+
+/* 刘海屏：贴住屏幕顶边，与刘海融为一体，只保留下方圆角 */
+.notch .island { border-radius: 0 0 14px 14px; }
+.notch .island.expanded { border-radius: 0 0 24px 24px; }
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--collapsed-h);
+  padding: 0 14px;
+  box-sizing: border-box;
+  white-space: nowrap;
+}
+
+.gap { flex: 1; }
+/* 刘海屏收起时，中间留出刘海的宽度 */
+.notch .gap { flex: 0 0 var(--notch-gap); }
+
+.where, .metric {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+.where { flex: 1 1 auto; }
+.notch .where, .notch .metric { flex: 1 1 0; }
+.metric { color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+
+.dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.dot.ok { background: var(--ok); }
+.dot.busy { background: var(--busy); animation: pulse 1s ease-in-out infinite; }
+.dot.error { background: var(--bad); }
+
+@keyframes pulse { 50% { opacity: 0.35; } }
+
+.panel {
+  padding: var(--top-inset) 16px 12px;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+.expanded .panel {
+  padding-top: calc(var(--top-inset) + 12px);
+  opacity: 1;
+  transition-delay: 120ms;
+}
+/* 展开后顶栏内容并入面板标题，避免重复显示 */
+.expanded .bar { display: none; }
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 20px;
+  white-space: nowrap;
+}
+.row > span { overflow: hidden; text-overflow: ellipsis; }
+.title { font-size: 17px; font-weight: 700; justify-content: space-between; }
+.delay { font-size: 13px; color: var(--ok); font-variant-numeric: tabular-nums; }
+.delay.slow { color: var(--changed); }
+.delay.bad { color: var(--bad); }
+.sub { color: var(--muted); font-size: 12px; }
+
+.tag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  color: #000;
+  background: var(--changed);
+}
+
+.history {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 3px;
+  margin: 8px 0;
+}
+.history i {
+  height: 6px;
+  border-radius: 3px;
+  background: #2c2c2e;
+}
+.history i.ok { background: var(--ok); }
+.history i.changed { background: var(--changed); }
+.history i.error { background: var(--bad); }
+
+.progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.track {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: #2c2c2e;
+  overflow: hidden;
+}
+.fill { width: 0; height: 100%; background: var(--busy); transition: width 300ms ease; }
+.progress.idle .track { display: none; }
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 8px;
+}
+.chips button { flex: none; }
+.chips button.active { background: #0a84ff; color: #fff; }
+
+button, select {
+  font: inherit;
+  font-size: 12px;
+  color: var(--fg);
+  background: #2c2c2e;
+  border: 0;
+  border-radius: 8px;
+  padding: 4px 9px;
+  cursor: pointer;
+}
+button:hover, select:hover { background: #3a3a3c; }
+button:disabled { opacity: 0.5; cursor: default; }
+select { flex: 1; min-width: 0; text-overflow: ellipsis; }
+.actions button { flex: none; }
+
+.warn { color: var(--changed); font-size: 12px; margin-top: 6px; }

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>geoclash 灵动岛</title>
+<link rel="stylesheet" href="island.css">
+<script type="module" src="island.js"></script>
+</head>
+<body>
+<div id="island" class="island">
+  <div class="bar">
+    <span class="dot" id="dot"></span>
+    <span class="where" id="where">geoclash</span>
+    <span class="gap"></span>
+    <span class="metric" id="metric">—</span>
+  </div>
+  <div class="panel">
+    <div class="row title">
+      <span id="place">—</span>
+      <span class="delay" id="delay"></span>
+    </div>
+    <div class="row sub" id="node"></div>
+    <div class="row sub">
+      <span id="ip">—</span>
+      <span class="tag" id="changed" hidden>IP 已变化</span>
+    </div>
+    <div class="history" id="history"></div>
+    <div class="progress" id="progress">
+      <div class="track"><div class="fill" id="fill"></div></div>
+      <span id="progress-text"></span>
+    </div>
+    <div class="chips" id="countries"></div>
+    <div class="row actions">
+      <select id="members" title="当前分组的节点"></select>
+      <button id="recheck" title="立即重测当前节点出口">重测出口</button>
+      <button id="refresh" title="立即完整检测一轮">立即检测</button>
+      <button id="status" title="打开 geoclash 状态页">状态页</button>
+    </div>
+    <div class="row warn" id="warn" hidden></div>
+  </div>
+</div>
+</body>
+</html>

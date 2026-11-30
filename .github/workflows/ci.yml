@@ -28,3 +28,30 @@ jobs:
 
       - name: Test
         run: go test ./...
+
+  # 灵动岛是独立 module（Wails v3 purego 后端，无 CGO，要求 Go 1.26）
+  island:
+    name: island (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: island
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: island/go.mod
+          cache-dependency-path: island/go.sum
+
+      - name: Vet
+        run: go vet -tags purego,private_mac_apis ./...
+
+      - name: Test
+        run: go test -tags purego,private_mac_apis ./...
