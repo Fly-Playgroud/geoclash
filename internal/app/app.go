@@ -189,7 +189,7 @@ func (a *App) initialSync(ctx context.Context) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.log.Printf("使用上次的检测结果接入 Clash（%d 个实测分组），随后开始新一轮检测", len(snap.Plan.Groups))
-	if notices := a.syncClash(ctx, snap.Env, snap); len(notices) > 0 {
+	if notices := a.syncClash(ctx, snap.Env, snap, nil); len(notices) > 0 {
 		s := *a.Snapshot()
 		s.Notices = append(append([]string(nil), s.Notices...), notices...)
 		a.publish(&s)
@@ -359,11 +359,15 @@ func (a *App) Incremental(ctx context.Context) {
 
 // finish 重新生成分组并同步到 Clash，然后保存状态。
 func (a *App) finish(ctx context.Context, env *discover.Env, envErr error, errs []string) {
+	var prev *plan.Plan
+	if old := a.Snapshot(); old != nil {
+		prev = old.Plan
+	}
 	snap := a.buildSnapshot(env, envErr, errs)
 	a.store.SetOrder(snap.Plan.IDs())
 	a.publish(snap)
 
-	notices := a.syncClash(ctx, env, snap)
+	notices := a.syncClash(ctx, env, snap, prev)
 	if len(notices) > 0 {
 		s := *a.Snapshot()
 		s.Notices = append(append([]string(nil), s.Notices...), notices...)

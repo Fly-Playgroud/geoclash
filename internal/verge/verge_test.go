@@ -136,7 +136,9 @@ func TestAttachExclude(t *testing.T) {
 }
 
 func TestInjectionContent(t *testing.T) {
-	out := run(t, "", testData("auto"), sampleConfig())
+	d := testData("auto")
+	d.Groups = append(d.Groups, GroupDef{ID: "SG", Name: "🇸🇬 新加坡-实测", Type: "select", URL: "https://www.gstatic.com/generate_204", Interval: 300, Tolerance: 50})
+	out := run(t, "", d, sampleConfig())
 	prov := out["proxy-providers"].(map[string]any)
 	us := prov["geoclash-US"].(map[string]any)
 	if us["url"] != "http://127.0.0.1:9876/provider/US" || us["proxy"] != "DIRECT" || us["path"] != "./geoclash/geoclash-US.yaml" {
@@ -147,7 +149,7 @@ func TestInjectionContent(t *testing.T) {
 		t.Errorf("第一条规则应为 PROCESS-NAME 直连，实际 %v", rules[0])
 	}
 	g := groupsOf(t, out)
-	if !reflect.DeepEqual(g["🌍 实测国家"], []string{"🇺🇸 美国-实测", "🇯🇵 日本-实测"}) {
+	if !reflect.DeepEqual(g["🌍 实测国家"], []string{"🇺🇸 美国-实测", "🇯🇵 日本-实测", "🇸🇬 新加坡-实测"}) {
 		t.Errorf("选择组成员 = %v", g["🌍 实测国家"])
 	}
 	for _, gi := range out["proxy-groups"].([]any) {
@@ -160,6 +162,10 @@ func TestInjectionContent(t *testing.T) {
 		case "🇯🇵 日本-实测":
 			if m["type"] != "fallback" || m["tolerance"] != nil {
 				t.Errorf("日本组 = %v", m)
+			}
+		case "🇸🇬 新加坡-实测":
+			if m["type"] != "select" || m["url"] != nil || m["interval"] != nil || m["tolerance"] != nil {
+				t.Errorf("select 组不应带测速参数：%v", m)
 			}
 		}
 	}

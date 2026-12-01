@@ -63,6 +63,15 @@ func TestStableOrder(t *testing.T) {
 	}
 }
 
+func TestGroupTypeApplied(t *testing.T) {
+	p := Build(cfg(t, "group-type: select"), sample(), nil)
+	for _, g := range p.Groups {
+		if g.Type != config.TypeSelect {
+			t.Errorf("%s 类型 = %s，期望 select", g.ID, g.Type)
+		}
+	}
+}
+
 func TestAutoMinNodes(t *testing.T) {
 	p := Build(cfg(t, "auto-min-nodes: 2"), sample(), nil)
 	if got := p.IDs(); !reflect.DeepEqual(got, []string{"JP", "SG"}) {

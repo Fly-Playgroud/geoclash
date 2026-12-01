@@ -49,6 +49,26 @@ func (p *Plan) Find(id string) *Group {
 	return nil
 }
 
+// KeyOf 按实测名称反查节点 Key；名称已去重，结果唯一。
+func (p *Plan) KeyOf(name string) (string, bool) {
+	for key, display := range p.Names {
+		if display == name {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+// HasMember 判断分组中是否有该实测名称的节点。
+func (g *Group) HasMember(name string) bool {
+	for _, m := range g.Members {
+		if m.DisplayName == name {
+			return true
+		}
+	}
+	return false
+}
+
 // Build 生成分组。nodes 需按来源顺序排列；prevOrder 为上次确定的分组顺序。
 //
 // 分组集合不变时沿用 prevOrder，避免节点数量波动导致顺序变化、进而触发不必要的脚本更新与热重载；
@@ -72,7 +92,7 @@ func Build(cfg *config.Config, nodes []store.NodeState, prevOrder []string) *Pla
 	if explicit {
 		defs = append(defs, cfg.Countries...)
 		if cfg.Others {
-			defs = append(defs, config.OthersCountry())
+			defs = append(defs, cfg.OthersCountry())
 		}
 	} else {
 		counts := map[string]int{}
@@ -81,7 +101,7 @@ func Build(cfg *config.Config, nodes []store.NodeState, prevOrder []string) *Pla
 		}
 		for code, c := range counts {
 			if c >= cfg.AutoMinNodes {
-				defs = append(defs, config.AutoCountry(code))
+				defs = append(defs, cfg.AutoCountry(code))
 			}
 		}
 	}

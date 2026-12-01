@@ -238,7 +238,7 @@ func (s *Server) view() StatusView {
 		}
 	}
 	for _, g := range snap.Plan.Groups {
-		gv := GroupView{ID: g.ID, Name: g.Name, Type: g.Type, Members: []string{}}
+		gv := GroupView{ID: g.ID, Name: g.Name, Type: string(g.Type), Members: []string{}}
 		for _, m := range g.Members {
 			gv.Members = append(gv.Members, m.DisplayName)
 		}

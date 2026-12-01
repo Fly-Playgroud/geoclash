@@ -42,6 +42,10 @@ interface: ""
 rename: "{flag} {city} {ip_tail} | {name}"
 city-lang: zh-CN         # zh-CN：中文优先，回退英文；en：英文
 
+# 实测分组的默认类型：url-test 按延迟自动选择；fallback 按顺序选第一个可用节点；
+# select 只接受手动选择，选中的节点失效时也不会自动切换。countries 中单独写的 type 优先
+group-type: url-test
+
 # 实测分组。留空为自动模式：每个检测到的国家各生成一组
 # 显式写法示例：
 #   countries: [US, JP, SG, TW]

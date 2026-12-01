@@ -79,7 +79,12 @@ function __geoclashApply(config) {
       proxy: "DIRECT",
       "health-check": { enable: true, url: x.url, interval: x.interval }
     };
-    var cg = { name: x.name, type: x.type, use: [pname], url: x.url, interval: x.interval };
+    var cg = { name: x.name, type: x.type, use: [pname] };
+    // select 组不做组级测速，url / interval 只对自动选择的分组有意义
+    if (x.type !== "select") {
+      cg.url = x.url;
+      cg.interval = x.interval;
+    }
     if (x.type === "url-test") cg.tolerance = x.tolerance;
     countryGroups.push(cg);
     names.push(x.name);

@@ -12,6 +12,7 @@ import (
 	"geoclash/internal/config"
 	"geoclash/internal/controller"
 	"geoclash/internal/discover"
+	"geoclash/internal/plan"
 	"geoclash/internal/verge"
 )
 
@@ -54,95 +55,124 @@ type SwitchResult struct {
 	Text    string `json:"text"`
 }
 
-// syncClash 把本轮结果同步到 Clash：写入脚本区块 → 热重载或刷新 provider → 首次自动切换。
-// 返回需要在状态页提示的信息。
-func (a *App) syncClash(ctx context.Context, env *discover.Env, snap *Snapshot) []string {
-	var notices []string
+// syncClash 把本轮结果同步到 Clash：写入脚本区块 → 热重载或刷新 provider → 迁移改名节点的选择 → 首次自动切换。
+// prev 为上一轮的分组结果，用于把选择迁移到改名后的节点；为 nil 时不迁移。返回需要在状态页提示的信息。
+func (a *App) syncClash(ctx context.Context, env *discover.Env, snap *Snapshot, prev *plan.Plan) []string {
 	isVerge := env != nil && env.Kind == discover.KindVerge
+	var notices []string
 	scriptChanged := false
-
-	// 1. 写入全局扩展脚本
 	if isVerge && a.cfg.Verge.WriteScript {
-		switch {
-		case env.GlobalScript == "":
-			notices = append(notices, "没有找到 Clash Verge Rev 的全局扩展脚本，无法自动写入")
-		default:
-			if script, err := os.ReadFile(env.GlobalScript); err == nil && verge.HasConstMain(string(script)) {
-				notices = append(notices, "全局扩展脚本用 const 声明了 main，geoclash 区块无法生效；请改为 function main 或 var main")
-			}
-			changed, err := verge.WriteScript(env.GlobalScript, snap.Block)
-			if err != nil {
-				notices = append(notices, "写入全局扩展脚本失败："+err.Error())
-			} else if changed {
-				scriptChanged = true
-				a.log.Printf("已更新全局扩展脚本中的 geoclash 区块：%s", env.GlobalScript)
-			}
-		}
+		notices, scriptChanged = a.writeGlobalScript(env, snap.Block)
 	}
 
 	ctl, err := a.ctl.fresh(ctx, env)
 	if err != nil {
-		notices = append(notices, err.Error()+"；provider 将依靠自身的刷新周期更新")
-		return notices
+		return append(notices, err.Error()+"；provider 将依靠自身的刷新周期更新")
 	}
-	proxies, err := ctl.Proxies(ctx)
+	// before 是刷新前的内核状态：用于判断分组结构是否变化，其中仍是上一轮的节点名，供迁移选择使用
+	before, err := ctl.Proxies(ctx)
 	if err != nil {
 		a.ctl.invalidate()
 		return append(notices, "读取内核分组失败："+err.Error())
 	}
 
-	// 2. 实测分组结构与内核不一致（或区块内容变化，例如修改了分组类型）时热重载，否则只刷新 provider
-	want := make([]string, len(snap.Plan.Groups))
-	for i, g := range snap.Plan.Groups {
-		want[i] = g.Name
-	}
-	sel, loaded := proxies[a.cfg.SelectorName]
-	needReload := len(want) > 0 && (!loaded || !sameSet(sel.All, want) || scriptChanged)
-	reloaded := false
-	if needReload {
-		switch {
-		case !isVerge:
-			notices = append(notices, "实测分组已变化：请用 geoclash script 获取最新脚本区块并重新生成 Clash 配置")
-		case !a.cfg.Verge.HotReload:
-			notices = append(notices, "实测分组已变化：将在 Clash Verge Rev 下次生成配置时生效（hot-reload 已关闭）")
-		default:
-			if err := a.hotReload(ctx, ctl, env, snap.Block); err != nil {
-				notices = append(notices, "热重载失败："+err.Error())
-			} else {
-				reloaded = true
-				a.log.Printf("已热重载内核配置（实测分组：%v）", want)
-			}
+	if a.groupsChanged(before, snap, scriptChanged) {
+		if n := a.reloadKernel(ctx, ctl, env, snap); n != "" {
+			notices = append(notices, n)
 		}
 	}
-	if !reloaded {
-		for _, g := range snap.Plan.Groups {
-			if _, ok := snap.Providers[g.ID]; !ok {
-				continue
-			}
-			err := ctl.RefreshProvider(ctx, verge.ProviderPrefix+g.ID)
-			if err != nil && !errors.Is(err, controller.ErrNotFound) {
-				a.log.Printf("刷新 provider %s 失败：%v", g.ID, err)
-			}
-		}
+	// 修复: 热重载重建 provider 时，mihomo 会优先加载 1 小时内的本地缓存文件，内核仍持有旧节点；
+	// 因此热重载之后同样主动刷新 provider，而不只在未重载时刷新
+	a.refreshProviders(ctx, ctl, snap)
+	a.applySelectionFixes(ctx, ctl, planSelectionFixes(before, prev, snap.Plan))
+	if a.cfg.AutoSwitch == config.SwitchOnce {
+		a.autoSwitchOnce(ctx, ctl, env)
 	}
 
-	// 3. 首次自动切换
-	if a.cfg.AutoSwitch == config.SwitchOnce {
-		if proxies, err = ctl.Proxies(ctx); err == nil {
-			for _, r := range a.autoSwitch(ctx, ctl, proxies, profileOf(env), nil) {
-				if r.Outcome == OutcomeSwitched {
-					a.log.Printf("首次挂接，已把分组「%s」切换到「%s」", r.Group, a.cfg.SelectorName)
-				}
-			}
+	latest, err := ctl.Proxies(ctx)
+	if err != nil {
+		return notices
+	}
+	notices = append(notices, a.attachNotices(latest)...)
+	_, ok := latest[a.cfg.SelectorName]
+	a.synced.Store(ok)
+	return notices
+}
+
+// writeGlobalScript 把区块写入 Verge 全局扩展脚本，返回提示信息与脚本是否发生变化。
+func (a *App) writeGlobalScript(env *discover.Env, block string) (notices []string, changed bool) {
+	if env.GlobalScript == "" {
+		return []string{"没有找到 Clash Verge Rev 的全局扩展脚本，无法自动写入"}, false
+	}
+	if script, err := os.ReadFile(env.GlobalScript); err == nil && verge.HasConstMain(string(script)) {
+		notices = append(notices, "全局扩展脚本用 const 声明了 main，geoclash 区块无法生效；请改为 function main 或 var main")
+	}
+	changed, err := verge.WriteScript(env.GlobalScript, block)
+	if err != nil {
+		return append(notices, "写入全局扩展脚本失败："+err.Error()), false
+	}
+	if changed {
+		a.log.Printf("已更新全局扩展脚本中的 geoclash 区块：%s", env.GlobalScript)
+	}
+	return notices, changed
+}
+
+// groupsChanged 判断是否需要热重载：实测分组集合与内核不一致，或脚本区块内容变化（例如修改了分组类型）。
+func (a *App) groupsChanged(before map[string]controller.Proxy, snap *Snapshot, scriptChanged bool) bool {
+	if len(snap.Plan.Groups) == 0 {
+		return false
+	}
+	sel, loaded := before[a.cfg.SelectorName]
+	return !loaded || !sameSet(sel.All, groupNames(snap.Plan)) || scriptChanged
+}
+
+// reloadKernel 热重载内核使实测分组生效；无法或不允许热重载时返回提示信息，成功时返回空串。
+func (a *App) reloadKernel(ctx context.Context, ctl *controller.Client, env *discover.Env, snap *Snapshot) string {
+	switch {
+	case env == nil || env.Kind != discover.KindVerge:
+		return "实测分组已变化：请用 geoclash script 获取最新脚本区块并重新生成 Clash 配置"
+	case !a.cfg.Verge.HotReload:
+		return "实测分组已变化：将在 Clash Verge Rev 下次生成配置时生效（hot-reload 已关闭）"
+	}
+	if err := a.hotReload(ctx, ctl, env, snap.Block); err != nil {
+		return "热重载失败：" + err.Error()
+	}
+	a.log.Printf("已热重载内核配置（实测分组：%v）", groupNames(snap.Plan))
+	return ""
+}
+
+// refreshProviders 让内核立即重新拉取各实测分组的 provider；内核中不存在的 provider 忽略。
+func (a *App) refreshProviders(ctx context.Context, ctl *controller.Client, snap *Snapshot) {
+	for _, g := range snap.Plan.Groups {
+		if _, ok := snap.Providers[g.ID]; !ok {
+			continue
+		}
+		err := ctl.RefreshProvider(ctx, verge.ProviderPrefix+g.ID)
+		if err != nil && !errors.Is(err, controller.ErrNotFound) {
+			a.log.Printf("刷新 provider %s 失败：%v", g.ID, err)
 		}
 	}
-	notices = append(notices, a.attachNotices(proxies)...)
-	// 确认实测分组已加载到内核（热重载后需要重新读取）
-	if latest, err := ctl.Proxies(ctx); err == nil {
-		_, ok := latest[a.cfg.SelectorName]
-		a.synced.Store(ok)
+}
+
+// autoSwitchOnce 读取内核最新状态，对新挂接的分组执行首次自动切换。
+func (a *App) autoSwitchOnce(ctx context.Context, ctl *controller.Client, env *discover.Env) {
+	proxies, err := ctl.Proxies(ctx)
+	if err != nil {
+		return
 	}
-	return notices
+	for _, r := range a.autoSwitch(ctx, ctl, proxies, profileOf(env), nil) {
+		if r.Outcome == OutcomeSwitched {
+			a.log.Printf("首次挂接，已把分组「%s」切换到「%s」", r.Group, a.cfg.SelectorName)
+		}
+	}
+}
+
+func groupNames(p *plan.Plan) []string {
+	names := make([]string, len(p.Groups))
+	for i, g := range p.Groups {
+		names[i] = g.Name
+	}
+	return names
 }
 
 // hotReload 把区块应用到 Verge 的运行时配置并提交给内核。

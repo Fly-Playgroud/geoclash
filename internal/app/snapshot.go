@@ -63,7 +63,7 @@ func (a *App) blockData(p *plan.Plan) verge.Data {
 	}
 	for _, g := range p.Groups {
 		d.Groups = append(d.Groups, verge.GroupDef{
-			ID: g.ID, Name: g.Name, Type: g.Type, URL: g.TestURL, Interval: g.Interval, Tolerance: g.Tolerance,
+			ID: g.ID, Name: g.Name, Type: string(g.Type), URL: g.TestURL, Interval: g.Interval, Tolerance: g.Tolerance,
 		})
 	}
 	return d

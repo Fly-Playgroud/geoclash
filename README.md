@@ -27,7 +27,8 @@ Nothing needs to be configured by default:
 - Runs a full check every 6 hours and creates one group per measured country (e.g. `🇺🇸 美国-实测`, "US – measured") plus a selector group `🌍 实测国家` ("measured countries").
 - Watches the current subscription file: within about half a minute after a subscription is updated or switched, only new nodes are probed and removed nodes are dropped.
 - Writes a geoclash block into the Verge global extension script. It is chained after your existing script, and the original is backed up as `Script.js.geoclash.bak`.
-- Hot-reloads the kernel when the set of groups changes. Proxy-type groups are switched to `🌍 实测国家` once, the first time they are attached.
+- When a node is renamed after a check (its exit city or IP changed), the node you picked or pinned in a measured group is carried over to the new name.
+- Hot-reloads the kernel when the set of groups or a group type changes. Proxy-type groups are switched to `🌍 实测国家` once, the first time they are attached.
 
 After a fresh install, the groups show up in Clash once the first check finishes (about a minute); add `--wait` to `install` to wait for it. Upgrades, restarts and autostart use the previous results and take effect immediately.
 
@@ -36,7 +37,7 @@ After a fresh install, the groups show up in Clash once the first check finishes
 - Nodes are dialed with mihomo's own protocol implementations, so Hysteria2, Trojan and every other mihomo protocol are supported.
 - Several IP geolocation services vote on the exit country (Cloudflare trace, ip-api, ipinfo, ipwho.is). The city is shown in the node name, Chinese first by default.
 - geoclash serves a `proxy-provider` per country on a local HTTP port. Clash fetches the nodes from there, and geoclash asks the kernel to refresh them after each check.
-- Group names, countries, selection strategy (`url-test` / `fallback`), the default country (`prefer`) and which groups follow the measured groups (`attach-to`: `auto` / `all` / a list) are all configurable in `config.yaml`. Set `city-lang: en` for English city names.
+- Group names, countries, selection strategy (`group-type`: `url-test` / `fallback` / `select`; `select` keeps your manual pick even when that node goes down), the default country (`prefer`) and which groups follow the measured groups (`attach-to`: `auto` / `all` / a list) are all configurable in `config.yaml`. Set `city-lang: en` for English city names.
 
 ## Dynamic Island
 

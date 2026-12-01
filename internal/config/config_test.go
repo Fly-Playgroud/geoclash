@@ -51,6 +51,26 @@ countries:
 	}
 }
 
+// group-type 作为未设置 type 的分组的默认值，countries 中单独设置的 type 优先。
+func TestGroupType(t *testing.T) {
+	c, err := Parse([]byte("group-type: select\ncountries:\n  - US\n  - { code: JP, type: url-test }\nothers: true"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Countries[0].Type != TypeSelect || c.Countries[1].Type != TypeURLTest {
+		t.Errorf("countries 类型 = %s, %s", c.Countries[0].Type, c.Countries[1].Type)
+	}
+	if got := c.AutoCountry("SG").Type; got != TypeSelect {
+		t.Errorf("自动模式分组类型 = %s", got)
+	}
+	if got := c.OthersCountry().Type; got != TypeSelect {
+		t.Errorf("「其他」分组类型 = %s", got)
+	}
+	if d := Default(); d.GroupType != TypeURLTest || d.AutoCountry("US").Type != TypeURLTest {
+		t.Errorf("默认类型应为 url-test：%s", d.GroupType)
+	}
+}
+
 func TestAttachTo(t *testing.T) {
 	cases := map[string]AttachTo{
 		"attach-to: auto": {Mode: AttachAuto},
@@ -76,6 +96,7 @@ func TestInvalid(t *testing.T) {
 		"countries: [{ codes: [DE, FR] }]",
 		"countries: [US, US]",
 		"countries: [{ code: US, type: load-balance }]",
+		"group-type: load-balance",
 		"exclude: ['(']",
 		"auto-switch: always",
 		"interval: 10s",

@@ -15,10 +15,22 @@ import (
 	"geoclash/internal/geo"
 )
 
-const (
-	TypeURLTest  = "url-test"
-	TypeFallback = "fallback"
+// GroupType 是实测分组的类型。
+type GroupType string
 
+// 实测分组类型：url-test 按延迟自动选择，fallback 按顺序选第一个可用节点，select 只接受手动选择。
+const (
+	TypeURLTest  GroupType = "url-test"
+	TypeFallback GroupType = "fallback"
+	TypeSelect   GroupType = "select"
+)
+
+// Valid 判断是否为支持的分组类型。
+func (t GroupType) Valid() bool {
+	return t == TypeURLTest || t == TypeFallback || t == TypeSelect
+}
+
+const (
 	AttachAuto = "auto"
 	AttachAll  = "all"
 	AttachList = "list"
@@ -28,6 +40,8 @@ const (
 	SwitchNever = "never"
 
 	DefaultTestURL = "https://www.gstatic.com/generate_204"
+
+	groupTypesText = "url-test、fallback 或 select" // 校验报错中的合法类型说明，与 GroupType.Valid 保持一致
 )
 
 // Duration 支持 "6h"、"10s" 这样的写法。
@@ -62,14 +76,14 @@ type Probe struct {
 
 // Country 是一个实测分组，对应一个或多个国家代码。
 type Country struct {
-	ID        string   `yaml:"id"`
-	Name      string   `yaml:"name"`
-	Code      string   `yaml:"code"`
-	Codes     []string `yaml:"codes"`
-	Type      string   `yaml:"type"`
-	TestURL   string   `yaml:"test-url"`
-	Interval  int      `yaml:"interval"`
-	Tolerance int      `yaml:"tolerance"`
+	ID        string    `yaml:"id"`
+	Name      string    `yaml:"name"`
+	Code      string    `yaml:"code"`
+	Codes     []string  `yaml:"codes"`
+	Type      GroupType `yaml:"type"`
+	TestURL   string    `yaml:"test-url"`
+	Interval  int       `yaml:"interval"`
+	Tolerance int       `yaml:"tolerance"`
 }
 
 // UnmarshalYAML 同时接受 "US" 和 {code: US, ...} 两种写法。
@@ -144,6 +158,7 @@ type Config struct {
 	Interface     string     `yaml:"interface"`
 	Rename        string     `yaml:"rename"`
 	CityLang      string     `yaml:"city-lang"`
+	GroupType     GroupType  `yaml:"group-type"` // 实测分组的默认类型；countries 中单独设置的 type 优先
 	Countries     []Country  `yaml:"countries"`
 	AutoMinNodes  int        `yaml:"auto-min-nodes"`
 	Others        bool       `yaml:"others"`
@@ -180,6 +195,7 @@ func Default() *Config {
 		},
 		Rename:       "{flag} {city} {ip_tail} | {name}",
 		CityLang:     "zh-CN",
+		GroupType:    TypeURLTest,
 		AutoMinNodes: 1,
 		SelectorName: "🌍 实测国家",
 		Prefer:       []string{"US"},
@@ -326,6 +342,9 @@ func (c *Config) normalize() error {
 	default:
 		return fmt.Errorf("auto-switch 只能是 once 或 never，当前为 %q", c.AutoSwitch)
 	}
+	if !c.GroupType.Valid() {
+		return fmt.Errorf("group-type 只能是 %s，当前为 %q", groupTypesText, c.GroupType)
+	}
 	switch c.CityLang {
 	case "zh-CN", "en":
 	default:
@@ -351,50 +370,66 @@ func (c *Config) normalize() error {
 		c.Prefer[i] = n
 	}
 
+	return c.normalizeCountries()
+}
+
+// normalizeCountries 规范化显式列出的实测分组，补齐默认值并校验 id 唯一。
+func (c *Config) normalizeCountries() error {
 	seenID := map[string]bool{}
 	for i := range c.Countries {
 		g := &c.Countries[i]
-		if g.Code != "" && len(g.Codes) > 0 {
-			return fmt.Errorf("countries[%d]：code 和 codes 只能设置一个", i)
-		}
-		if g.Code != "" {
-			g.Codes = []string{g.Code}
-		}
-		if len(g.Codes) == 0 {
-			return fmt.Errorf("countries[%d]：缺少 code 或 codes", i)
-		}
-		for j, code := range g.Codes {
-			n := geo.Normalize(code)
-			if n == "" {
-				return fmt.Errorf("countries[%d]：无效的国家代码 %q", i, code)
-			}
-			g.Codes[j] = n
-		}
-		if g.ID == "" {
-			if len(g.Codes) > 1 {
-				return fmt.Errorf("countries[%d]：使用 codes 时必须设置 id", i)
-			}
-			g.ID = g.Codes[0]
-		}
-		if !validID(g.ID) {
-			return fmt.Errorf("countries[%d]：id %q 只能包含字母、数字、- 和 _", i, g.ID)
+		if err := g.normalize(c.GroupType); err != nil {
+			return fmt.Errorf("countries[%d]：%w", i, err)
 		}
 		if seenID[g.ID] {
 			return fmt.Errorf("countries[%d]：id %q 重复", i, g.ID)
 		}
 		seenID[g.ID] = true
-		g.applyDefaults()
-		if g.Type != TypeURLTest && g.Type != TypeFallback {
-			return fmt.Errorf("countries[%d]：type 只能是 url-test 或 fallback", i)
-		}
 	}
 	return nil
 }
 
-// applyDefaults 补齐分组的默认值，名称按单国家自动生成。
-func (g *Country) applyDefaults() {
+// normalize 规范化单个分组：国家代码转为标准形式、推导 id、补齐默认值并校验类型。
+func (g *Country) normalize(defType GroupType) error {
+	if g.Code != "" && len(g.Codes) > 0 {
+		return errors.New("code 和 codes 只能设置一个")
+	}
+	if g.Code != "" {
+		g.Codes = []string{g.Code}
+	}
+	if len(g.Codes) == 0 {
+		return errors.New("缺少 code 或 codes")
+	}
+	for j, code := range g.Codes {
+		n := geo.Normalize(code)
+		if n == "" {
+			return fmt.Errorf("无效的国家代码 %q", code)
+		}
+		g.Codes[j] = n
+	}
+	if g.ID == "" {
+		if len(g.Codes) > 1 {
+			return errors.New("使用 codes 时必须设置 id")
+		}
+		g.ID = g.Codes[0]
+	}
+	if !validID(g.ID) {
+		return fmt.Errorf("id %q 只能包含字母、数字、- 和 _", g.ID)
+	}
+	g.applyDefaults(defType)
+	if !g.Type.Valid() {
+		return fmt.Errorf("type 只能是 %s", groupTypesText)
+	}
+	return nil
+}
+
+// applyDefaults 补齐分组的默认值，未设置 type 时取 defType（为空时取 url-test），名称按单国家自动生成。
+func (g *Country) applyDefaults(defType GroupType) {
+	if defType == "" {
+		defType = TypeURLTest
+	}
 	if g.Type == "" {
-		g.Type = TypeURLTest
+		g.Type = defType
 	}
 	if g.TestURL == "" {
 		g.TestURL = DefaultTestURL
@@ -418,17 +453,17 @@ func AutoGroupName(code string) string {
 	return geo.Flag(code) + " " + geo.Name(code) + "-实测"
 }
 
-// AutoCountry 为自动模式下检测到的国家生成分组定义。
-func AutoCountry(code string) Country {
+// AutoCountry 为自动模式下检测到的国家生成分组定义，类型取 group-type。
+func (c *Config) AutoCountry(code string) Country {
 	g := Country{ID: code, Codes: []string{code}}
-	g.applyDefaults()
+	g.applyDefaults(c.GroupType)
 	return g
 }
 
-// OthersCountry 是显式列表模式下「其他」分组的定义。
-func OthersCountry() Country {
+// OthersCountry 是显式列表模式下「其他」分组的定义，类型取 group-type。
+func (c *Config) OthersCountry() Country {
 	g := Country{ID: "OTHERS", Name: "🏳️ 其他-实测"}
-	g.applyDefaults()
+	g.applyDefaults(c.GroupType)
 	return g
 }
 

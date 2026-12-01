@@ -131,6 +131,7 @@ verge-mihomo -d /Library/Application Support/clash-verge-service/users/501/runti
 - 城市取值：只采信**国家判断与投票结果一致**的接口。优先使用 ip-api 的中文城市名；没有时依次回退到 ipinfo、ipwho.is 的英文城市名。
 - 如果本轮投票过程没有查询到 ip-api，会为取城市额外查询一次。
 - **按出口 IP 缓存城市**：同一个出口 IP 的城市不会在两轮检测之间来回跳变，只有出口 IP 改变时才重新获取。这样节点名称保持稳定，避免 url-test 因为改名而重新选择。
+- **改名后迁移选择**：内核按名称记住 select 组的选择和 url-test / fallback 组的固定。出口 IP 变化（家宽、轮换出口很常见）导致改名后，内核找不到旧名称，select 组会回到第一个成员，url-test / fallback 组会回到自动选择。因此每轮同步时，geoclash 在刷新 provider 或热重载**之前**读取各国家组的选择（select 取 `now`，url-test / fallback 取 `fixed`），刷新之后按「旧名称 → 节点 Key → 新名称」重新选中同一个节点。节点已经换到别的国家组或被移出时，url-test / fallback 组清除过期的固定，select 组保持内核默认行为；分组类型与上一轮不同时不迁移。
 - 所有接口都没有城市信息时，名称中省略城市部分。
 
 ### 4.4 节点命名
@@ -173,7 +174,7 @@ verge-mihomo -d /Library/Application Support/clash-verge-service/users/501/runti
 - 一开始就连续两个接口失败时，判定节点不可用，不再查询其余接口。
 - **疑似断网**：一轮（或一次增量）检测中至少 3 个节点且全部失败时，多半是网络尚未就绪（例如刚从睡眠中唤醒，Clash 立即更新了订阅），等待 60 秒后整体重测一次。
 - **节点换密码时继承结果**：机场更新订阅时常常更换节点密码，节点标识随之改变。新节点的名称、协议、服务器、端口与某个被删除的节点完全相同时，视为同一个节点，先继承其国家、城市等结果（以及连续失败轮数），再按本次检测结果更新。这样即使本次检测失败，节点也不会立即离开分组。
-- **防抖动**：节点偶尔检测失败时保留上次的结果，连续失败 N 轮（默认 2）才从国家组中移出。真正失效的节点由 Clash 的 url-test 健康检查跳过。
+- **防抖动**：节点偶尔检测失败时保留上次的结果，连续失败 N 轮（默认 2）才从国家组中移出。真正失效的节点由 Clash 的 url-test / fallback 健康检查跳过；`select` 组不会跳过，需要手动切换。
 - 「剩余流量」「套餐到期」之类的信息节点本身连不通，会被自动排除；另外支持配置正则手动排除。
 - 检测结果持久化到本地 JSON 文件，程序重启后可以立即提供上次的结果。
 
@@ -204,6 +205,7 @@ countries:                                     # 完整写法，可以混用
   - { code: JP, type: fallback }
   - { code: TW, name: "🇹🇼 台湾-实测", tolerance: 100 }
   - { id: EU, name: "🇪🇺 欧洲-实测", codes: [DE, FR, NL, GB] }
+  - { code: SG, type: select }
 ```
 
 | 字段 | 默认值 | 说明 |
@@ -211,10 +213,20 @@ countries:                                     # 完整写法，可以混用
 | `code` / `codes` | — | 单个或多个国家代码（二选一） |
 | `id` | 等于 `code` | provider 名称 `geoclash-<id>`，以及接口路径 `/provider/<id>`；使用 `codes` 时必填 |
 | `name` | 自动生成 | 分组显示名称 |
-| `type` | `url-test` | `url-test` 或 `fallback` |
+| `type` | 取 `group-type` | `url-test`、`fallback` 或 `select` |
 | `test-url` | `https://www.gstatic.com/generate_204` | 健康检查地址 |
 | `interval` | `300` | 健康检查间隔（秒） |
 | `tolerance` | `50` | 仅 `url-test` 使用 |
+
+顶层的 `group-type`（默认 `url-test`）是所有实测分组的默认类型，自动模式生成的分组、「其他」分组和没有写 `type` 的显式分组都使用它：
+
+| 类型 | 组内选择 | 选中的节点失效时 |
+|---|---|---|
+| `url-test` | 按延迟自动选择；手动选择即「固定」 | 回到自动选择，节点恢复后回到固定的节点 |
+| `fallback` | 按顺序选第一个可用节点；手动选择即「固定」 | 选下一个可用节点 |
+| `select` | 只接受手动选择，默认第一个成员 | **不切换**，需要手动换节点 |
+
+`select` 组不写 `url` / `interval` / `tolerance`，provider 的健康检查保留，用来显示延迟。修改类型会改变脚本区块，下一轮同步时自动热重载。
 
 显式列表模式下，开启 `others: true` 会额外生成一个「🏳️ 其他-实测」分组，包含所有不在列表中的节点。默认关闭。
 
@@ -281,13 +293,13 @@ geoclash 区块的 `__geoclashApply(config)` 函数会：
 
 1. **先清除**上一次注入的内容：名称以 `geoclash-` 开头的 provider、`use` 中引用了这些 provider 的分组、「🌍 实测国家」选择组及它在其他分组中的引用、geoclash 的 `PROCESS-NAME` 规则。因此重复执行结果不变（幂等）。
 2. 每个分组注入一个 `proxy-provider`（`geoclash-<id>`）。
-3. 每个分组注入一个代理组，类型为 `url-test` 或 `fallback`，`use: [geoclash-<id>]`。
+3. 每个分组注入一个代理组，类型取分组的 `type`（`url-test` / `fallback` / `select`），`use: [geoclash-<id>]`；`select` 组不带 `url` / `interval` / `tolerance`。
 4. 注入「🌍 实测国家」选择组，包含上面所有分组；`prefer` 中第一个有节点的国家排在最前，作为默认选择（见 7.4）。
 5. 把「🌍 实测国家」插入挂接分组的**第一位**，原有成员全部保留（见 7.4）。
 6. 在规则最前面插入 `PROCESS-NAME,...,DIRECT`。
 7. 分组顺序：实测分组放在分组列表**最前面**——「🌍 实测国家」在首位，其后是各国家组（顺序同「🌍 实测国家」的成员顺序），再后是订阅原有的分组。
 
-使用效果：被挂接的分组默认跟随「🌍 实测国家」，「🌍 实测国家」默认选择优先国家（如「🇺🇸 美国-实测」），组内自动选择**实测在该国**的节点。你也可以随时在任何分组里手动改选原有节点。
+使用效果：被挂接的分组默认跟随「🌍 实测国家」，「🌍 实测国家」默认选择优先国家（如「🇺🇸 美国-实测」），组内按分组类型（默认 `url-test` 按延迟自动选择）选择**实测在该国**的节点。你也可以随时在任何分组里手动改选原有节点。
 
 ### 7.4 挂接与跟随（通用规则）
 
@@ -412,7 +424,7 @@ try {
 
 ### 7.6 国家集合变化时的热重载
 
-**触发条件**：只有国家集合变化（例如新出现一个国家）时才会触发。日常节点在已有国家之间变动，只走 ② 刷新 provider。
+**触发条件**：国家集合变化（例如新出现一个国家），或脚本区块内容变化（例如修改 `type` / `group-type`）时触发。日常节点在已有国家之间变动，只走 ② 刷新 provider。
 
 **流程**：
 
@@ -422,6 +434,7 @@ try {
 4. 只修改 `proxy-providers`、`proxy-groups`、`rules`，**不改动** `tun`、`dns`、监听端口、controller 等任何其他字段。
 5. 本地用 mihomo 的配置解析器预校验，失败则放弃重载并记录错误。
 6. 通过 controller 发送 `PUT /configs`（以 payload 形式提交，不写文件）。
+7. 重载后同样刷新各 provider。mihomo 重建 provider 时，如果本地缓存文件（`./geoclash/geoclash-<id>.yaml`）在刷新间隔（1 小时）内，会直接使用缓存而不拉取（`component/resource/fetcher.go` `Initial`），内核会继续持有上一轮的节点名，直到下次拉取。
 
 **是否会裸连出网**（已对照 mihomo v1.19.34 源码确认）：**不会**。
 
@@ -446,8 +459,8 @@ try {
 | 决定哪些节点进入哪个分组 | ✅（provider 的内容） | ❌ |
 | 维护分组结构 | ✅（脚本区块） | ✅（执行脚本） |
 | 原有分组首次跟随实测分组 | ✅（自动切换一次） | ❌ |
-| 记住用户的手动选择 | ❌ | ✅ store-selected |
-| 组内选择节点（测延迟、故障转移） | ❌ | ✅ url-test / fallback |
+| 记住用户的手动选择 | 节点改名时迁移选择（4.3） | ✅ store-selected |
+| 组内选择节点（测延迟、故障转移、手动选择） | ❌ | ✅ url-test / fallback / select |
 | 转发用户流量 | ❌ | ✅ |
 
 ### 7.8 节点会出现两份
@@ -574,6 +587,7 @@ interface: ""              # 可选，检测流量绑定的网卡名；为空时
 rename: "{flag} {city} {ip_tail} | {name}"
 city-lang: zh-CN           # zh-CN：中文优先，回退英文；en：英文
 
+group-type: url-test       # 实测分组的默认类型：url-test / fallback / select（见 5.3）
 countries: []              # 留空为自动模式（见第 5 节）
 auto-min-nodes: 1
 others: false              # 仅显式列表模式有效

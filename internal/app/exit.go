@@ -335,13 +335,7 @@ func appendHistory(history []ExitSample, c ExitSample, limit int) []ExitSample {
 
 // findNode 按实测名或原名在检测结果中查找节点。
 func findNode(snap *Snapshot, name string) (store.NodeState, bool) {
-	key := ""
-	for k, display := range snap.Plan.Names {
-		if display == name {
-			key = k
-			break
-		}
-	}
+	key, _ := snap.Plan.KeyOf(name)
 	for _, n := range snap.Nodes {
 		if n.Key == key || key == "" && n.Name == name {
 			return n, true

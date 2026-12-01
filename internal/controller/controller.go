@@ -41,12 +41,16 @@ const (
 	GlobalGroup = "GLOBAL"
 	// TypeSelector 是 select 分组的类型名（Proxy.Type）。
 	TypeSelector = "Selector"
+	// TypeURLTest 是 url-test 分组的类型名（Proxy.Type）。
+	TypeURLTest = "URLTest"
+	// TypeFallback 是 fallback 分组的类型名（Proxy.Type）。
+	TypeFallback = "Fallback"
 )
 
 // IsGroup 判断是否为会选择成员的分组。
 func (p Proxy) IsGroup() bool {
 	switch p.Type {
-	case TypeSelector, "URLTest", "Fallback", "LoadBalance", "Relay", "Smart":
+	case TypeSelector, TypeURLTest, TypeFallback, "LoadBalance", "Relay", "Smart":
 		return true
 	}
 	return false
